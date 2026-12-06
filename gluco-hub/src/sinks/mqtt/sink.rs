@@ -16,7 +16,7 @@
 //! * Shutdown via `CancellationToken`: on Drop the token is cancelled,
 //!   the poll task best-effort publishes `online: false`, and exits.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ use rustls_pemfile::Item;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use gluco_hub_core::{CoreError, Reading, Sink};
+use gluco_hub_core::{CoreError, PatientId, Reading, Sink, SourceId, Timestamp};
 use rumqttc::Transport;
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{
@@ -68,6 +68,7 @@ const OFFLINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// client's bounded channel.
 pub struct MqttSink {
     client: Arc<Mutex<DeliveryQueue>>,
+    confirmed: tokio::sync::Mutex<HashSet<(SourceId, PatientId, Timestamp)>>,
     topic_glucose: String,
     qos: QoS,
     include_patient: bool,
@@ -233,6 +234,7 @@ impl MqttSink {
 
         Ok(Self {
             client,
+            confirmed: tokio::sync::Mutex::new(HashSet::new()),
             topic_glucose: format!("{}/glucose", cfg.topic_prefix),
             qos: mqtt_qos(cfg.qos),
             include_patient: cfg.include_patient_id,
@@ -264,10 +266,26 @@ impl Sink for MqttSink {
             return Ok(());
         }
 
+        // Keep acknowledgements across cancellation of a partially sent batch.
+        // shortcut: progress is in memory; persist acknowledgements if replay on restart becomes unacceptable.
+        let mut confirmed = self.confirmed.lock().await;
+        let sources: HashSet<_> = readings.iter().map(|r| &r.source_id).collect();
+        let keys: HashSet<_> = readings
+            .iter()
+            .map(|r| (r.source_id.clone(), r.patient_id.clone(), r.timestamp))
+            .collect();
+        confirmed.retain(|key| !sources.contains(&key.0) || keys.contains(key));
         let props = glucose_publish_properties();
-        let mut published: u64 = 0;
 
         for reading in readings {
+            let key = (
+                reading.source_id.clone(),
+                reading.patient_id.clone(),
+                reading.timestamp,
+            );
+            if confirmed.contains(&key) {
+                continue;
+            }
             let payload = wire::glucose_payload(reading, self.include_patient);
             let bytes = serde_json::to_vec(&payload).map_err(|e| {
                 self.stats
@@ -307,14 +325,6 @@ impl Sink for MqttSink {
                 Err(error) => Err(error),
             };
             if let Err(e) = delivery {
-                // Stamp the partial success before bubbling up so a
-                // mid-batch failure does not lose the count.
-                if published > 0 {
-                    self.stats
-                        .lock()
-                        .expect("mqtt stats mutex poisoned")
-                        .record_publish(published);
-                }
                 self.stats
                     .lock()
                     .expect("mqtt stats mutex poisoned")
@@ -323,15 +333,13 @@ impl Sink for MqttSink {
                     message: e.to_string(),
                 });
             }
-            published += 1;
-        }
-
-        if published > 0 {
+            confirmed.insert(key);
             self.stats
                 .lock()
                 .expect("mqtt stats mutex poisoned")
-                .record_publish(published);
+                .record_publish(1);
         }
+        confirmed.retain(|key| !sources.contains(&key.0));
 
         debug!(
             count = readings.len(),
@@ -862,6 +870,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!state.path().join("dlq/mqtt.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_retries_only_the_unconfirmed_suffix() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = std::sync::Arc::new(
+            MqttSink::new(
+                &cfg(listener.local_addr().unwrap().port(), "test", 60),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut connection = accept_test_connection(&listener).await;
+        let first = one_reading();
+        let mut second = first.clone();
+        second.timestamp =
+            Timestamp::from_unix_seconds(first.timestamp.unix_seconds() + 1).unwrap();
+        let batch = [first, second];
+        let push = tokio::spawn({
+            let sink = sink.clone();
+            let batch = batch.clone();
+            async move { sink.push(&batch).await }
+        });
+        let Packet::Publish(first) = next_packet(&mut connection).await else {
+            panic!("expected first reading");
+        };
+        connection
+            .send(Packet::PubAck(PubAck::new(first.pkid, None)))
+            .await
+            .unwrap();
+        let Packet::Publish(second) = next_packet(&mut connection).await else {
+            panic!("expected second reading");
+        };
+        push.abort();
+        assert!(push.await.unwrap_err().is_cancelled());
+        connection
+            .send(Packet::PubAck(PubAck::new(second.pkid, None)))
+            .await
+            .unwrap();
+
+        let retry = tokio::spawn(async move { sink.push(&batch).await });
+        let Packet::Publish(retried) = next_packet(&mut connection).await else {
+            panic!("expected replay");
+        };
+        assert_eq!(retried.payload, second.payload);
+        connection
+            .send(Packet::PubAck(PubAck::new(retried.pkid, None)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Close Clock View event streams during graceful shutdown.
 - Wait for the broker's matching MQTT acknowledgement before confirming QoS 1
   and QoS 2 readings. Retry unconfirmed readings through the configured DLQ.
+- Keep acknowledged MQTT batch progress on delivery timeout while the process
+  is running, and preserve distinct subsecond readings in the DLQ.
 
 - Staging PRs run dependency-policy and container integration checks; future Renovate
   updates target staging and use the existing review merge gate.

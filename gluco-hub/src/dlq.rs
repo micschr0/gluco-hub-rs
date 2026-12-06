@@ -259,8 +259,8 @@ impl Sink for DlqSink {
 }
 
 /// Merge `existing` and `batch` into a single set keyed by
-/// `(timestamp_secs, source_id, patient_id)`, sorted oldest-first —
-/// `timestamp_secs` leads the tuple so the `BTreeMap`'s ascending-key
+/// `(timestamp, source_id, patient_id)`, sorted oldest-first —
+/// `timestamp` leads the tuple so the `BTreeMap`'s ascending-key
 /// order is chronological across every source/patient, not grouped by
 /// `source_id` first. Later occurrences (from `batch`) win on collisions
 /// — important when LLU later returns a trend-corrected version of the
@@ -272,14 +272,10 @@ impl Sink for DlqSink {
 /// patient_id + timestamp combination.
 fn merge_dedup(existing: &[Reading], batch: &[Reading]) -> Vec<Reading> {
     use std::collections::BTreeMap;
-    let mut map: BTreeMap<(i64, String, String), Reading> = BTreeMap::new();
+    let mut map = BTreeMap::new();
     for r in existing.iter().chain(batch.iter()) {
         map.insert(
-            (
-                r.timestamp.unix_seconds(),
-                r.source_id.as_str().to_string(),
-                r.patient_id.as_str().to_string(),
-            ),
+            (r.timestamp, r.source_id.as_str(), r.patient_id.as_str()),
             r.clone(),
         );
     }
@@ -485,6 +481,18 @@ mod tests {
         assert_eq!(leap_timestamp.unix_seconds(), ordinary.unix_seconds());
         assert_eq!(leap_timestamp.unix_millis(), 1_483_228_800_125);
         assert_eq!(serde_json::to_string(&leap_timestamp).unwrap(), leap);
+        let mut first = reading_at(0);
+        first.timestamp = ordinary;
+        let mut second = first.clone();
+        second.timestamp = leap_timestamp;
+        let merged = merge_dedup(&[second], &[first]);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|reading| reading.timestamp)
+                .collect::<Vec<_>>(),
+            [ordinary, leap_timestamp]
+        );
     }
 
     #[tokio::test]
