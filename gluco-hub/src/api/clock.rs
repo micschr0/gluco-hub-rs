@@ -23,7 +23,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::stream::Stream;
+use futures::{Stream, StreamExt};
 use gluco_hub_core::Trend;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -347,7 +347,7 @@ pub async fn clock_state(State(state): State<AppState>, Query(q): Query<ClockQue
         // The single-slot cache has no previous reading, so a delta cannot be
         // derived here without fabricating data. The SSE event carries it.
         delta: None,
-        timestamp_ms: reading.timestamp.timestamp_millis(),
+        timestamp_ms: reading.timestamp.unix_millis(),
         poll_interval_ms,
         zone: glucose_zone(value, lo, hi).to_string(),
         patient_label: None,
@@ -389,7 +389,13 @@ pub async fn clock_events_sse(State(state): State<AppState>, headers: HeaderMap)
         .unwrap_or(false);
 
     let rx = state.clock_tx.subscribe();
-    let stream = reading_event_stream(rx, eink);
+    let stream = reading_event_stream(rx, eink).take_until(async move {
+        if let Some(mut shutdown) = state.shutdown {
+            let _ = shutdown.wait_for(|requested| *requested).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    });
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
@@ -584,7 +590,7 @@ mod tests {
         use crate::api::router_with_state;
         use axum::body::Body;
         use axum::http::Request;
-        use chrono::{TimeZone, Utc};
+        use gluco_hub_core::Timestamp;
         use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, ReadingCache, SourceId};
         use http_body_util::BodyExt;
         use tower::ServiceExt;
@@ -593,7 +599,7 @@ mod tests {
         cache.update(&[Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("primary").unwrap(),
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
             glucose: GlucoseMgDl::new(123.0).unwrap(),
             trend: Trend::Flat,
         }]);
@@ -703,6 +709,30 @@ mod tests {
         assert!(body.contains("hi:200"), "hi must reflect query: {body}");
         assert!(body.contains("\"mmol\""), "unit must reflect query");
         assert!(body.contains("eink:true"), "eink must reflect query");
+    }
+
+    #[tokio::test]
+    async fn sse_closes_when_server_begins_shutdown() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let mut state = test_state(None);
+        state.shutdown = Some(receiver);
+        let clock_sender = state.clock_tx.clone();
+        let response = crate::api::router_with_state(state)
+            .oneshot(Request::get("/clock/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+            .await
+            .expect("an open Clock stream must not block shutdown")
+            .unwrap();
+        assert_eq!(clock_sender.receiver_count(), 0);
     }
 
     #[tokio::test]
@@ -1021,6 +1051,7 @@ mod tests {
         });
         let (clock_tx, _clock_rx) = broadcast::channel(16);
         AppState {
+            shutdown: None,
             cache: cache.unwrap_or_default(),
             metrics_handle: handle,
             bearer_token: None,

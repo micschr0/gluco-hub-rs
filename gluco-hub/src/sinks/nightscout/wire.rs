@@ -74,7 +74,7 @@ pub struct NsEntry {
 /// rejected by `GlucoseMgDl::new`.
 pub fn entry_from_reading(r: &Reading, device: Option<&str>, app: Option<&str>) -> NsEntry {
     NsEntry {
-        date: r.timestamp.timestamp_millis(),
+        date: r.timestamp.unix_millis(),
         sgv: r.glucose.get().round() as i64,
         direction: NsDirection::from(r.trend),
         kind: "sgv",
@@ -86,14 +86,14 @@ pub fn entry_from_reading(r: &Reading, device: Option<&str>, app: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId};
 
     fn reading(value: f64, trend: Trend) -> Reading {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
             glucose: GlucoseMgDl::new(value).unwrap(),
             trend,
         }

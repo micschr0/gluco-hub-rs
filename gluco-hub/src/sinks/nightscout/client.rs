@@ -297,7 +297,7 @@ fn retry_backoff(attempt: u32) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, SourceId, Trend};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -306,7 +306,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
             glucose: GlucoseMgDl::new(142.0).unwrap(),
             trend: Trend::Flat,
         }

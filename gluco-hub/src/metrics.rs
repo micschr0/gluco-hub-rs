@@ -24,7 +24,6 @@ pub const COUNTER_DLQ_ENQUEUED: &str = "cgm_dlq_enqueued_total";
 pub const COUNTER_DLQ_DRAINED: &str = "cgm_dlq_drained_total";
 pub const COUNTER_DLQ_EVICTED: &str = "cgm_dlq_evicted_total";
 pub const GAUGE_DLQ_SIZE: &str = "cgm_dlq_size";
-pub const GAUGE_GLUCOSE: &str = "cgm_glucose_mgdl";
 pub const GAUGE_BUILD_INFO: &str = "gluco_hub_build_info";
 
 /// Compile-time list of enabled Cargo features. Returned as a stable,
@@ -143,11 +142,6 @@ fn describe_all() {
         GAUGE_DLQ_SIZE,
         Unit::Count,
         "Current in-memory size of each sink's DLQ"
-    );
-    describe_gauge!(
-        GAUGE_GLUCOSE,
-        Unit::Count,
-        "Most recently observed glucose value in mg/dL"
     );
     describe_gauge!(
         GAUGE_BUILD_INFO,

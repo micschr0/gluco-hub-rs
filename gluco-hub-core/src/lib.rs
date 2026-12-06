@@ -7,6 +7,7 @@ pub mod error;
 pub mod model;
 pub mod sink;
 pub mod source;
+mod timestamp;
 
 #[cfg(feature = "mock-source")]
 pub mod mock;
@@ -16,6 +17,7 @@ pub use error::CoreError;
 pub use model::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
 pub use sink::Sink;
 pub use source::Source;
+pub use timestamp::Timestamp;
 
 #[cfg(feature = "mock-source")]
 pub use mock::MockSource;

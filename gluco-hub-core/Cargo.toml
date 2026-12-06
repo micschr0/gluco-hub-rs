@@ -12,11 +12,9 @@ mock-source = []
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

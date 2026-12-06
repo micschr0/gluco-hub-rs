@@ -57,7 +57,7 @@ impl Sink for NightscoutSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, SourceId, Trend};
     use secrecy::SecretString;
     use wiremock::matchers::{method, path};
@@ -67,7 +67,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
             glucose: GlucoseMgDl::new(value).unwrap(),
             trend: Trend::Flat,
         }

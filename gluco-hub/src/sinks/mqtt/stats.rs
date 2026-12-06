@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use chrono::Utc;
+use gluco_hub_core::Timestamp;
 
 use super::wire::StatsSnapshot;
 
@@ -51,7 +51,7 @@ impl MqttStatsState {
     /// `publish_with_properties` future resolves Ok for each reading.
     pub fn record_publish(&mut self, n: u64) {
         self.publishes_total = self.publishes_total.saturating_add(n);
-        self.last_publish_ts_ms = Some(Utc::now().timestamp_millis());
+        self.last_publish_ts_ms = Some(Timestamp::now().unix_millis());
     }
 
     pub fn record_publish_error(&mut self) {
@@ -63,7 +63,7 @@ impl MqttStatsState {
     /// reconnects (operators compute reconnects as `connects_total - 1`).
     pub fn record_connect(&mut self) {
         self.connects_total = self.connects_total.saturating_add(1);
-        self.last_connect_ts_ms = Some(Utc::now().timestamp_millis());
+        self.last_connect_ts_ms = Some(Timestamp::now().unix_millis());
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {

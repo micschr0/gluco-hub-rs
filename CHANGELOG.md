@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Rust API:** `Reading::timestamp` now uses `gluco_hub_core::Timestamp`.
+  The service preserves HTTP and DLQ timestamp strings and the existing
+  MQTT/Nightscout epoch-millisecond fields.
+
+- Give the read-only Compose service a persistent volume for its state.
+- Persist sink deliveries that time out so they can be retried after restart.
+- Use one deterministic source for the HTTP reading, Clock View and poll status
+  when several sources feed the service.
+- Close Clock View event streams during graceful shutdown.
+- Wait for the broker's matching MQTT acknowledgement before confirming QoS 1
+  and QoS 2 readings. Retry unconfirmed readings through the configured DLQ.
+
 - Staging PRs run dependency-policy and container integration checks; future Renovate
   updates target staging and use the existing review merge gate.
 
@@ -21,6 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   configured sink yields exactly one router with the DLQ layer both on and off.
 
 ### Security
+
+- Remove patient readings from metrics and service logs. When API Bearer
+  authentication is configured, Prometheus scrapes must send the token too.
 
 - **Clock View unauthenticated PHI exposure** — `/clock/state`,
   `/clock/history`, and `/clock/events` (SSE) served the same glucose value,

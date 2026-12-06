@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono_tz::Tz;
 use gluco_hub_core::{CoreError, PatientId, Reading, Source, SourceId};
+use jiff::tz::TimeZone;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -58,7 +58,7 @@ pub struct LluSource {
     /// Patient's local IANA timezone. LLU `Timestamp` values are
     /// wall-clock-in-this-zone; `mapping::reading_from_measurement` uses
     /// it to convert each reading to UTC before it leaves the source.
-    source_tz: Tz,
+    source_tz: TimeZone,
     tokens: Arc<Mutex<Option<LluTokens>>>,
     expiry_skew: Duration,
 }
@@ -69,7 +69,7 @@ impl LluSource {
         client: LluAuthClient,
         creds: LluCredentials,
         selection: ConnectionSelection,
-        source_tz: Tz,
+        source_tz: TimeZone,
     ) -> Self {
         Self {
             id,
@@ -200,7 +200,7 @@ impl Source for LluSource {
             .data
             .graph_data
             .iter()
-            .filter_map(|m| reading_from_measurement(m, &patient_id, &self.id, self.source_tz))
+            .filter_map(|m| reading_from_measurement(m, &patient_id, &self.id, &self.source_tz))
             .collect();
 
         // Merge the connection's live `glucoseMeasurement` (1-min-fresh)
@@ -213,7 +213,7 @@ impl Source for LluSource {
         // surface as duplicate-timestamp readings to sinks.
         if let Some(live) = live_measurement
             && let Some(live_reading) =
-                reading_from_measurement(&live, &patient_id, &self.id, self.source_tz)
+                reading_from_measurement(&live, &patient_id, &self.id, &self.source_tz)
         {
             let newer_than_graph = readings
                 .iter()
@@ -342,7 +342,7 @@ mod tests {
             client,
             creds(),
             ConnectionSelection::First,
-            Tz::UTC,
+            TimeZone::UTC,
         )
     }
 
@@ -574,7 +574,7 @@ mod tests {
             client,
             creds(),
             ConnectionSelection::ByPatientId(PatientId::new("patient-b").unwrap()),
-            Tz::UTC,
+            TimeZone::UTC,
         );
         let readings = source.fetch_latest().await.expect("fetch");
         assert_eq!(readings.len(), 2);

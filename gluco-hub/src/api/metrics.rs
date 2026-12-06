@@ -31,6 +31,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(crate::poll_status::PollStatus::default());
         let (clock_tx, _clock_rx) = tokio::sync::broadcast::channel(16);
         let state = AppState {
+            shutdown: None,
             cache: ReadingCache::new(),
             metrics_handle: handle,
             bearer_token: None,

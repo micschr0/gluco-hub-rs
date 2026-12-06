@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::Timestamp;
 use crate::error::CoreError;
 
 /// Trend arrow reported by a CGM. Fixed set — never accept raw strings.
@@ -92,7 +92,7 @@ impl GlucoseMgDl {
 pub struct Reading {
     pub patient_id: PatientId,
     pub source_id: SourceId,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub glucose: GlucoseMgDl,
     pub trend: Trend,
 }

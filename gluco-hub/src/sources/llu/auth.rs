@@ -396,12 +396,8 @@ fn content_type_of(headers: &reqwest::header::HeaderMap) -> Option<String> {
 }
 
 /// Emit a debug log with the response context that produced a decode
-/// failure. Only fires on the error path — a healthy response never
-/// hits this. Body is truncated to `SNIPPET_BYTES` and rendered with
-/// `from_utf8_lossy` so binary garbage (e.g. raw gzip bytes, before we
-/// enabled the `gzip` feature) shows up as `\xNN` placeholders rather
-/// than panicking the formatter. Gated behind `debug` to avoid spamming
-/// production logs; operators flip on `RUST_LOG=debug` when investigating.
+/// failure. Keep the payload and parser error text out of logs because
+/// either can contain credentials or health data.
 fn log_protocol_failure(
     endpoint: &'static str,
     status: reqwest::StatusCode,
@@ -409,16 +405,13 @@ fn log_protocol_failure(
     raw: &[u8],
     err: &serde_json::Error,
 ) {
-    const SNIPPET_BYTES: usize = 200;
-    let snippet = String::from_utf8_lossy(&raw[..raw.len().min(SNIPPET_BYTES)]);
     debug!(
         endpoint,
         status = status.as_u16(),
         content_type = content_type.unwrap_or("<missing>"),
         body_bytes = raw.len(),
-        truncated = raw.len() > SNIPPET_BYTES,
-        body_snippet = %snippet,
-        error = %err,
+        error_line = err.line(),
+        error_column = err.column(),
         "llu response decode failed",
     );
 }

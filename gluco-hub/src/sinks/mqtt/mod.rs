@@ -32,14 +32,14 @@ pub use sink::MqttSink;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
 
     fn one_reading() -> Reading {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             glucose: GlucoseMgDl::new(120.0).unwrap(),
             trend: Trend::Flat,
         }

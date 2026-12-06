@@ -534,15 +534,14 @@ fn validate_llu_version(value: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Reject anything chrono-tz cannot resolve to a real IANA zone. Gated
+/// Reject names that cannot be resolved to a real IANA zone. Gated
 /// behind the `source-llu` feature only because that's where the value
 /// is consumed; without the feature we still accept the syntactic form
 /// so an operator can pre-fill the config.
 fn validate_iana_tz(value: &str) -> Result<(), ValidationError> {
     #[cfg(feature = "source-llu")]
     {
-        value
-            .parse::<chrono_tz::Tz>()
+        jiff::tz::TimeZone::get(value)
             .map(|_| ())
             .map_err(|_| ValidationError::new("unknown_iana_timezone"))
     }

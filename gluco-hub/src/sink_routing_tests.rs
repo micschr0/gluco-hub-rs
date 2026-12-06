@@ -2,8 +2,8 @@
 
 //! Exercise configuration, destination construction, pollers and real sink output.
 use super::*;
-use chrono::{TimeZone, Utc};
 use futures::{SinkExt, StreamExt};
+use gluco_hub_core::Timestamp;
 use gluco_hub_core::{CoreError, GlucoseMgDl, PatientId, SourceId, Trend};
 use rumqttc::v5::mqttbytes::v5::{Codec, ConnAck, ConnectReturnCode, Packet, PubAck, Publish};
 use serde_json::Value;
@@ -108,7 +108,7 @@ async fn poll_once(name: &str, sinks: Vec<Arc<sink_router::SinkRouter>>, secs: i
     let source = Arc::new(FixedSource(Reading {
         source_id: SourceId::new(format!("sensor-{name}")).unwrap(),
         patient_id: PatientId::new(format!("patient-{name}")).unwrap(),
-        timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+        timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
         glucose: GlucoseMgDl::new(mgdl).unwrap(),
         trend: Trend::Flat,
     }));
@@ -117,7 +117,7 @@ async fn poll_once(name: &str, sinks: Vec<Arc<sink_router::SinkRouter>>, secs: i
     let poller = tokio::spawn(poll_loop_single(
         name.into(),
         source,
-        ReadingCache::new(),
+        Some(ReadingCache::new()),
         sinks,
         Duration::from_secs(60),
         None,
@@ -132,6 +132,64 @@ async fn poll_once(name: &str, sinks: Vec<Arc<sink_router::SinkRouter>>, secs: i
     result
         .expect("poll cycle completes")
         .expect("poll status sent");
+}
+
+#[tokio::test]
+async fn secondary_source_does_not_replace_http_clock_or_status() {
+    let cache = ReadingCache::new();
+    let (status, mut status_rx) = tokio::sync::watch::channel(poll_status::PollStatus::default());
+    let status = Arc::new(status);
+    let (tx, mut events) = tokio::sync::broadcast::channel(16);
+    let clock = api::ClockSink {
+        tx: Arc::new(tx),
+        history: api::new_history(),
+    };
+    let directory = tempfile::tempdir().unwrap();
+
+    for (name, selected_cache, seconds, value) in [
+        ("primary", Some(cache.clone()), 200, 125.0),
+        ("secondary", None, 100, 175.0),
+    ] {
+        let heartbeat = directory.path().join(name);
+        let poller = tokio::spawn(poll_loop_single(
+            name.into(),
+            Arc::new(FixedSource(Reading {
+                source_id: SourceId::new(name).unwrap(),
+                patient_id: PatientId::new(format!("patient-{name}")).unwrap(),
+                timestamp: Timestamp::from_unix_seconds(seconds).unwrap(),
+                glucose: GlucoseMgDl::new(value).unwrap(),
+                trend: Trend::Flat,
+            })),
+            selected_cache,
+            Vec::new(),
+            Duration::from_secs(60),
+            Some(heartbeat.clone()),
+            status.clone(),
+            clock.clone(),
+        ));
+        let completed = tokio::time::timeout(Duration::from_secs(3), async {
+            while !heartbeat.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        poller.abort();
+        completed.unwrap();
+        assert_eq!(status_rx.has_changed().unwrap(), name == "primary");
+        status_rx.borrow_and_update();
+    }
+
+    assert_eq!(
+        cache.latest().unwrap().patient_id.as_str(),
+        "patient-primary"
+    );
+    let event = events.try_recv().unwrap();
+    assert_eq!((event.timestamp_ms, event.value), (200_000, 125.0));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(clock.history.lock().unwrap().len(), 1);
 }
 
 async fn check_routing(per_source: bool, dlq: bool) {
@@ -266,7 +324,7 @@ async fn scoped_queues_restart_and_drain_without_cross_replay_or_legacy_loss() {
     let old = Reading {
         source_id: SourceId::new("sensor-a/../b").unwrap(),
         patient_id: PatientId::new("patient-a").unwrap(),
-        timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+        timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
         glucose: GlucoseMgDl::new(99.0).unwrap(),
         trend: Trend::Flat,
     };
