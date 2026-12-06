@@ -36,6 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Use Debian 13 for the distroless runtime to ship updated glibc and OpenSSL.
+
 - Remove patient readings from metrics and service logs. When API Bearer
   authentication is configured, Prometheus scrapes must send the token too.
 
