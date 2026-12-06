@@ -10,7 +10,7 @@ pub mod mosquitto;
 #[cfg(feature = "sink-nightscout")]
 pub mod nightscout_container;
 
-use chrono::{DateTime, TimeZone, Utc};
+use gluco_hub_core::Timestamp;
 use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
 
 /// Build a `Reading` with deterministic patient/source ids and a
@@ -22,15 +22,16 @@ pub fn reading(ts_secs: i64, mgdl: f64) -> Reading {
     Reading {
         patient_id: PatientId::new("itest-patient").expect("patient id"),
         source_id: SourceId::new("itest").expect("source id"),
-        timestamp: Utc.timestamp_opt(ts_secs, 0).single().expect("ts"),
+        timestamp: Timestamp::from_unix_seconds(ts_secs).expect("valid Unix timestamp"),
         glucose: GlucoseMgDl::new(mgdl).expect("glucose"),
         trend: Trend::Flat,
     }
 }
 
 /// Compute a timestamp `secs_ago` seconds before the current UTC time.
-pub fn recent_ts(secs_ago: i64) -> DateTime<Utc> {
-    Utc::now() - chrono::Duration::seconds(secs_ago)
+pub fn recent_ts(secs_ago: i64) -> Timestamp {
+    Timestamp::from_unix_seconds(Timestamp::now().unix_seconds() - secs_ago)
+        .expect("recent timestamp")
 }
 
 /// Generate a fresh unique id for a test run (uuid v4). Used as MQTT

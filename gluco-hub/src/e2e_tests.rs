@@ -136,7 +136,7 @@ async fn full_pipeline_pulls_from_llu_and_pushes_to_nightscout() {
             region: Region::Eu,
         },
         ConnectionSelection::ByPatientId(PatientId::new("patient-42").unwrap()),
-        chrono_tz::Tz::UTC,
+        jiff::tz::TimeZone::UTC,
     ));
 
     // --- Build the sink: real NightscoutSink pointing at the same wiremock.
@@ -242,7 +242,7 @@ async fn full_pipeline_survives_nightscout_502_and_keeps_cache_fresh() {
             region: Region::Eu,
         },
         ConnectionSelection::ByPatientId(PatientId::new("patient-42").unwrap()),
-        chrono_tz::Tz::UTC,
+        jiff::tz::TimeZone::UTC,
     ));
 
     let ns_client =
@@ -309,7 +309,7 @@ mod dlq_e2e {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, Sink, SourceId, Trend};
     use secrecy::SecretString;
     use tempfile::TempDir;
@@ -329,10 +329,7 @@ mod dlq_e2e {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc
-                .timestamp_opt(ts_secs, 0)
-                .single()
-                .expect("ts_secs is a valid non-ambiguous UTC timestamp"),
+            timestamp: Timestamp::from_unix_seconds(ts_secs).expect("valid Unix timestamp"),
             glucose: GlucoseMgDl::new(mgdl).unwrap(),
             trend: Trend::Flat,
         }
@@ -432,7 +429,7 @@ mod dlq_e2e {
 
         assert!(!dlq_file.exists(), "DLQ file must be deleted after drain");
         assert_eq!(
-            router.watermark("llu").map(|t| t.timestamp()),
+            router.watermark("llu").map(Timestamp::unix_seconds),
             Some(1_700_000_300),
             "watermark advances to newest reading after success"
         );
@@ -547,7 +544,7 @@ mod dlq_e2e {
 
         assert!(!dlq_file.exists(), "DLQ file removed after drain");
         assert_eq!(
-            router2.watermark("llu").map(|t| t.timestamp()),
+            router2.watermark("llu").map(Timestamp::unix_seconds),
             Some(1_700_000_400),
             "watermark advanced to newest reading after drain+replay"
         );
@@ -646,7 +643,7 @@ mod dlq_e2e {
             .map(|l| {
                 let entry: PersistedEntry =
                     serde_json::from_str(l).expect("parse DLQ line as PersistedEntry");
-                entry.reading.timestamp.timestamp()
+                entry.reading.timestamp.unix_seconds()
             })
             .collect();
         assert_eq!(
