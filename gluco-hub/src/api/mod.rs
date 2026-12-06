@@ -54,6 +54,7 @@ const X_DISCLAIMER_VALUE: HeaderValue = HeaderValue::from_static("not-for-medica
 /// pushes one point per successful reading via `push_history`.
 #[derive(Clone)]
 pub struct AppState {
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     pub cache: ReadingCache,
     pub metrics_handle: PrometheusHandle,
     pub bearer_token: Option<SecretString>,
@@ -73,8 +74,8 @@ pub struct AppState {
 /// Build the public HTTP router with state.
 ///
 /// Routing layout:
-/// - `/healthz` and `/metrics` are always public.
-/// - `/glucose/*` and the Clock View data endpoints (`/clock/state`,
+/// - `/healthz` is always public.
+/// - `/metrics`, `/glucose/*` and the Clock View data endpoints (`/clock/state`,
 ///   `/clock/history`, `/clock/events`) run through the Bearer
 ///   middleware. If `bearer_token` is `None` the middleware
 ///   short-circuits to passthrough so unauthenticated local-dev usage
@@ -87,9 +88,13 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub(crate) fn router_with_state(state: AppState) -> Router {
-    let public = Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/metrics", get(metrics::metrics));
+    let public = Router::new().route("/healthz", get(health::healthz));
+    let scrape = Router::new()
+        .route("/metrics", get(metrics::metrics))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_bearer,
+        ));
 
     let glucose = Router::new()
         .route("/latest", get(glucose::latest))
@@ -117,6 +122,7 @@ pub(crate) fn router_with_state(state: AppState) -> Router {
         ));
 
     public
+        .merge(scrape)
         .nest("/glucose", glucose)
         .nest("/api/v1", api_v1)
         .nest("/clock", clock_data)
@@ -159,6 +165,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(crate::poll_status::PollStatus::default());
         let (clock_tx, _clock_rx) = broadcast::channel(16);
         AppState {
+            shutdown: None,
             cache: ReadingCache::new(),
             metrics_handle: handle,
             bearer_token: bearer.map(|s| SecretString::from(s.to_string())),
@@ -255,13 +262,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_remains_public_when_auth_enabled() {
-        let app = router(state(Some("supersecret")));
-        let resp = app
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+    async fn metrics_exposes_only_operational_data_and_respects_bearer() {
+        use gluco_hub_core::Timestamp;
+        use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
+
+        for (bearer, authorization, expected) in [
+            (None, None, StatusCode::OK),
+            (Some("synthetic-token"), None, StatusCode::UNAUTHORIZED),
+            (
+                Some("synthetic-token"),
+                Some("Bearer synthetic-token"),
+                StatusCode::OK,
+            ),
+        ] {
+            let state = state(bearer);
+            state.cache.update(&[Reading {
+                patient_id: PatientId::new("synthetic-patient").unwrap(),
+                source_id: SourceId::new("primary").unwrap(),
+                timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+                glucose: GlucoseMgDl::new(167.25).unwrap(),
+                trend: Trend::Flat,
+            }]);
+            let mut request = Request::get("/metrics");
+            if let Some(value) = authorization {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            let response = router(state)
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for sensitive in [
+                "cgm_glucose_mgdl",
+                "synthetic-patient",
+                "167.25",
+                "1700000000",
+            ] {
+                assert!(!text.contains(sensitive), "unexpected field: {sensitive}");
+            }
+            if expected == StatusCode::OK {
+                assert!(text.contains("gluco_hub_build_info"));
+            }
+        }
     }
 
     /// `X-Disclaimer` must appear on every API response, including

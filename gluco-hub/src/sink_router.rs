@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use gluco_hub_core::Timestamp;
 use gluco_hub_core::{CoreError, Reading, Sink, SourceId};
 use tracing::debug;
 
@@ -35,6 +35,7 @@ pub struct SinkRouter {
     sink: std::sync::Arc<dyn Sink>,
     /// None for a shared destination; otherwise only this source may push.
     source: Option<SourceId>,
+    persists_timeouts: bool,
     /// Highest `timestamp` of any reading successfully pushed to the
     /// wrapped sink, keyed by the `source_id` of the batch it came from.
     /// Keyed per-source (rather than one shared watermark) because
@@ -46,7 +47,7 @@ pub struct SinkRouter {
     /// timestamp permanently filter out another source's older-but-new
     /// readings. `None` for a given key until that source's first
     /// successful push.
-    watermarks: Mutex<HashMap<String, DateTime<Utc>>>,
+    watermarks: Mutex<HashMap<String, Timestamp>>,
 }
 
 /// What `push_filtered` did this cycle — surfaced so the caller can
@@ -69,8 +70,18 @@ impl SinkRouter {
         Self {
             sink,
             source: None,
+            persists_timeouts: false,
             watermarks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_persisted_timeouts(mut self) -> Self {
+        self.persists_timeouts = true;
+        self
+    }
+
+    pub fn persists_timeouts(&self) -> bool {
+        self.persists_timeouts
     }
 
     /// Retain the configured source name outside any DLQ wrapper.
@@ -91,7 +102,7 @@ impl SinkRouter {
     }
 
     /// Visible for tests and the HTTP API.
-    pub fn watermark(&self, source_id: &str) -> Option<DateTime<Utc>> {
+    pub fn watermark(&self, source_id: &str) -> Option<Timestamp> {
         self.watermarks
             .lock()
             .expect("watermark mutex poisoned")
@@ -163,7 +174,6 @@ impl SinkRouter {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use chrono::TimeZone;
     use gluco_hub_core::{GlucoseMgDl, PatientId, SourceId, Trend};
     use std::sync::Arc;
 
@@ -171,7 +181,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
             glucose: GlucoseMgDl::new(110.0).unwrap(),
             trend: Trend::Flat,
         }
@@ -233,7 +243,10 @@ mod tests {
         assert_eq!(outcome.replayed, 0, "first push is not replay");
         assert_eq!(sink.pushes().len(), 1);
         assert_eq!(sink.pushes()[0].len(), 3);
-        assert_eq!(router.watermark("llu").map(|t| t.timestamp()), Some(300));
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(300)
+        );
     }
 
     #[tokio::test]
@@ -262,8 +275,11 @@ mod tests {
         let pushes = sink.pushes();
         assert_eq!(pushes.len(), 2);
         assert_eq!(pushes[1].len(), 1);
-        assert_eq!(pushes[1][0].timestamp.timestamp(), 400);
-        assert_eq!(router.watermark("llu").map(|t| t.timestamp()), Some(400));
+        assert_eq!(pushes[1][0].timestamp.unix_seconds(), 400);
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(400)
+        );
     }
 
     #[tokio::test]
@@ -273,7 +289,10 @@ mod tests {
 
         // Initial successful push.
         let _ = router.push_filtered("llu", &[reading_at(100)]).await;
-        assert_eq!(router.watermark("llu").map(|t| t.timestamp()), Some(100));
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(100)
+        );
 
         // Sink fails on the next cycle (e.g. broker offline). Two new readings.
         sink.set_fail(true);
@@ -282,7 +301,7 @@ mod tests {
         assert!(result2.is_err());
         assert_eq!(outcome2.pushed, 2, "tried to push the 2 new readings");
         assert_eq!(
-            router.watermark("llu").map(|t| t.timestamp()),
+            router.watermark("llu").map(Timestamp::unix_seconds),
             Some(100),
             "watermark must NOT advance on failure"
         );
@@ -312,7 +331,10 @@ mod tests {
             "first success + recovery push (failure left no record)"
         );
         assert_eq!(pushes[1].len(), 3);
-        assert_eq!(router.watermark("llu").map(|t| t.timestamp()), Some(400));
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(400)
+        );
     }
 
     #[tokio::test]
@@ -345,7 +367,10 @@ mod tests {
             .push_filtered("llu", &[reading_at(450), reading_at(600)])
             .await;
         assert_eq!(outcome.pushed, 1, "stale 450 filtered, only 600 sent");
-        assert_eq!(router.watermark("llu").map(|t| t.timestamp()), Some(600));
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(600)
+        );
     }
 
     #[tokio::test]
@@ -360,7 +385,10 @@ mod tests {
         let router = SinkRouter::new(sink.clone());
 
         let _ = router.push_filtered("a", &[reading_at(1_000)]).await;
-        assert_eq!(router.watermark("a").map(|t| t.timestamp()), Some(1_000));
+        assert_eq!(
+            router.watermark("a").map(Timestamp::unix_seconds),
+            Some(1_000)
+        );
         assert_eq!(router.watermark("b"), None, "b has not pushed yet");
 
         // "b"'s reading is far older than "a"'s watermark but brand new
@@ -371,15 +399,18 @@ mod tests {
             outcome.pushed, 1,
             "b's own-older reading must not be filtered by a's watermark"
         );
-        assert_eq!(router.watermark("b").map(|t| t.timestamp()), Some(100));
         assert_eq!(
-            router.watermark("a").map(|t| t.timestamp()),
+            router.watermark("b").map(Timestamp::unix_seconds),
+            Some(100)
+        );
+        assert_eq!(
+            router.watermark("a").map(Timestamp::unix_seconds),
             Some(1_000),
             "a's watermark must be unaffected by b's push"
         );
 
         let pushes = sink.pushes();
         assert_eq!(pushes.len(), 2);
-        assert_eq!(pushes[1][0].timestamp.timestamp(), 100);
+        assert_eq!(pushes[1][0].timestamp.unix_seconds(), 100);
     }
 }

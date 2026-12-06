@@ -47,6 +47,7 @@ pub struct DlqSink {
     name: &'static str,
     file_path: PathBuf,
     max_entries: usize,
+    delivery_timeout: Option<std::time::Duration>,
     /// In-memory mirror of the on-disk queue. Sorted by
     /// `(patient_id, timestamp)`; held under a tokio mutex because
     /// every operation crosses an `.await`.
@@ -122,9 +123,15 @@ impl DlqSink {
             name,
             file_path,
             max_entries,
+            delivery_timeout: None,
             state: Mutex::new(queue),
             shared_depth,
         })
+    }
+
+    pub fn with_delivery_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.delivery_timeout = Some(timeout);
+        self
     }
 
     /// Visible for tests.
@@ -175,7 +182,18 @@ impl Sink for DlqSink {
         // Attempt the inner push. Release the mutex during the await
         // is NOT what we want — we must keep ordering deterministic.
         // The tokio Mutex held across `.await` is the documented pattern.
-        let push_result = self.inner.push(&final_set).await;
+        let push = self.inner.push(&final_set);
+        let push_result = if let Some(timeout) = self.delivery_timeout {
+            tokio::time::timeout(timeout, push)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CoreError::Sink {
+                        message: "[TIMEOUT] sink delivery timed out".into(),
+                    })
+                })
+        } else {
+            push.await
+        };
 
         match push_result {
             Ok(()) => {
@@ -258,7 +276,7 @@ fn merge_dedup(existing: &[Reading], batch: &[Reading]) -> Vec<Reading> {
     for r in existing.iter().chain(batch.iter()) {
         map.insert(
             (
-                r.timestamp.timestamp(),
+                r.timestamp.unix_seconds(),
                 r.source_id.as_str().to_string(),
                 r.patient_id.as_str().to_string(),
             ),
@@ -332,7 +350,7 @@ fn persist_queue(path: &std::path::Path, queue: &[Reading]) -> std::io::Result<(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, SourceId, Trend};
     use std::sync::Mutex as StdMutex;
     use tempfile::TempDir;
@@ -341,7 +359,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
             glucose: GlucoseMgDl::new(110.0).unwrap(),
             trend: Trend::Flat,
         }
@@ -351,7 +369,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new(source_id).unwrap(),
-            timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
             glucose: GlucoseMgDl::new(110.0).unwrap(),
             trend: Trend::Flat,
         }
@@ -415,7 +433,7 @@ mod tests {
                 .unwrap();
         queue_b.push(&[reading_at(200)]).await.unwrap();
         assert_eq!(target_b.pushes()[0].len(), 1);
-        assert_eq!(target_b.pushes()[0][0].timestamp.timestamp(), 200);
+        assert_eq!(target_b.pushes()[0][0].timestamp.unix_seconds(), 200);
 
         let target_a = ScriptedSink::new("mqtt", vec![Ok(())]);
         let queue_a =
@@ -426,10 +444,47 @@ mod tests {
         assert_eq!(
             replay[0]
                 .iter()
-                .map(|r| r.timestamp.timestamp())
+                .map(|r| r.timestamp.unix_seconds())
                 .collect::<Vec<_>>(),
             [100, 300]
         );
+    }
+
+    #[test]
+    fn legacy_jsonl_timestamp_preserves_precision_and_epoch_millis() {
+        let directory = TempDir::new().unwrap();
+        let file = directory.path().join("legacy.jsonl");
+        let legacy = serde_json::json!({
+            "v": 1,
+            "reading": {
+                "patient_id": "p1",
+                "source_id": "llu",
+                "timestamp": "1969-12-31T23:59:59.999999Z",
+                "glucose": 125.0,
+                "trend": "Flat"
+            }
+        });
+        std::fs::write(&file, format!("{legacy}\n")).unwrap();
+        let queued = load_queue(&file).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].timestamp.unix_seconds(), -1);
+        assert_eq!(queued[0].timestamp.unix_millis(), -1);
+        persist_queue(&file, &queued).unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(rewritten, legacy);
+    }
+
+    #[test]
+    fn legacy_leap_second_remains_distinct_in_the_queue() {
+        let ordinary: Timestamp = serde_json::from_str("\"2016-12-31T23:59:59.999Z\"").unwrap();
+        let leap = "\"2016-12-31T23:59:60.125Z\"";
+        let leap_timestamp: Timestamp = serde_json::from_str(leap).unwrap();
+        let next: Timestamp = serde_json::from_str("\"2017-01-01T00:00:00Z\"").unwrap();
+        assert!(ordinary < leap_timestamp && leap_timestamp < next);
+        assert_eq!(leap_timestamp.unix_seconds(), ordinary.unix_seconds());
+        assert_eq!(leap_timestamp.unix_millis(), 1_483_228_800_125);
+        assert_eq!(serde_json::to_string(&leap_timestamp).unwrap(), leap);
     }
 
     #[tokio::test]
@@ -492,8 +547,8 @@ mod tests {
         assert_eq!(pushes.len(), 2);
         // Recovery push contained 100 + 200 (drained) + 300 (new).
         assert_eq!(pushes[1].len(), 3);
-        assert_eq!(pushes[1][0].timestamp.timestamp(), 100);
-        assert_eq!(pushes[1][2].timestamp.timestamp(), 300);
+        assert_eq!(pushes[1][0].timestamp.unix_seconds(), 100);
+        assert_eq!(pushes[1][2].timestamp.unix_seconds(), 300);
         assert!(!dir.path().join("dlq/mqtt.jsonl").exists());
     }
 
@@ -560,8 +615,8 @@ mod tests {
         let c = reading_at(200); // duplicate timestamp
         let merged = merge_dedup(&[a.clone(), b.clone()], std::slice::from_ref(&c));
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].timestamp.timestamp(), 100);
-        assert_eq!(merged[1].timestamp.timestamp(), 200);
+        assert_eq!(merged[0].timestamp.unix_seconds(), 100);
+        assert_eq!(merged[1].timestamp.unix_seconds(), 200);
     }
 
     #[test]
@@ -570,8 +625,8 @@ mod tests {
         let (kept, evicted) = enforce_cap(set, 3);
         assert_eq!(evicted, 2);
         assert_eq!(kept.len(), 3);
-        assert_eq!(kept[0].timestamp.timestamp(), 300);
-        assert_eq!(kept[2].timestamp.timestamp(), 500);
+        assert_eq!(kept[0].timestamp.unix_seconds(), 300);
+        assert_eq!(kept[2].timestamp.unix_seconds(), 500);
     }
 
     #[test]
@@ -595,7 +650,7 @@ mod tests {
         assert_eq!(kept.len(), 3);
         // The two chronologically oldest (b@100, b@200) must be dropped;
         // a@400, a@500, and b@300 survive regardless of source_id.
-        let kept_secs: Vec<i64> = kept.iter().map(|r| r.timestamp.timestamp()).collect();
+        let kept_secs: Vec<i64> = kept.iter().map(|r| r.timestamp.unix_seconds()).collect();
         assert_eq!(kept_secs, vec![300, 400, 500]);
     }
 
