@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reject invalid LibreLink Up authentication headers before sending requests.
+
 - Update the `latest` and `stable` container aliases after signing a final CalVer release.
 
 ### Changed
