@@ -153,7 +153,7 @@ graph TB
         S1["Stage 1 · chef\nrust:1.87.0-bookworm\ncmake · cargo-chef"]
         S2["Stage 2 · planner\nmanifests + stubs\n→ recipe.json"]
         S3["Stage 3 · build\ncargo chef cook (deps)\n→ cargo build --release"]
-        S4["Stage 4 · runtime\ndistroless/cc-debian12:nonroot\nuid 65532 · no shell"]
+        S4["Stage 4 · runtime\ndistroless/cc-debian13:nonroot\nuid 65532 · no shell"]
         S1 --> S2 --> S3 --> S4
     end
 ```
