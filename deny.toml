@@ -30,7 +30,7 @@ ignore = [
     # Separate dev-only maintenance exceptions, not vulnerability waivers.
     # Reassess when testcontainers/compose dependencies change; never accept
     # untrusted archives or compose files on the strength of these exceptions.
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is testcontainers 0.27.3 archive support, dev/test only; no patched release; temporary exception pending upstream replacement" },
+    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is testcontainers archive support, dev/test only; no patched release; temporary exception pending upstream replacement" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11 via serde_yaml/docker-compose-types/testcontainers parses the repository's Nightscout test fixture, dev/test only; no patched release; pending upstream replacement" },
 ]
 
