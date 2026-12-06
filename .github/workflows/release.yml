@@ -250,13 +250,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Channel model:
-      #   :main                      — stable; main-only pushes (release-cuts)
-      #   :testing                   — pre-release tags (v*-rc/alpha/beta)
-      #   :latest, :stable, floating — final tags only (v2026.510.0, no suffix)
-      # `latest=false` disables auto-latest so :latest is set exclusively by
-      # the explicit suffix-filtered raw rule below — no RC ever moves
-      # :latest, :stable, :2026, or :2026.510.
       - name: Compute image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -276,9 +269,6 @@ jobs:
             org.opencontainers.image.licenses=AGPL-3.0-or-later
           tags: |
             type=raw,value=main,enable={{is_default_branch}}
-            type=raw,value=testing,enable=${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') }}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref, '-') }}
             type=semver,pattern={{major}},enable=${{ !contains(github.ref, '-') }}
@@ -351,3 +341,18 @@ jobs:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true
+
+      - name: Promote signed release aliases
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          REF: ${{ github.ref }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          calver='^refs/tags/[0-9]{4}\.[0-9]+\.[0-9]+'
+          if [[ $REF =~ ${calver}$ ]]; then
+            docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:stable" "$IMAGE@$DIGEST"
+          elif [[ $REF =~ ${calver}-(alpha|beta|rc)\.[0-9]+$ ]]; then
+            docker buildx imagetools create -t "$IMAGE:testing" "$IMAGE@$DIGEST"
+          fi
