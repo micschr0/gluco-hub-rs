@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Update the `latest` and `stable` container aliases after signing a final CalVer release.
+
 ## [2026.1206.0] - 2026-12-06
 
 ### Changed
