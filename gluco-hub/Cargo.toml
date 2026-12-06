@@ -27,7 +27,7 @@ mock-source = ["gluco-hub-core/mock-source"]
 # flag so they don't slow down every `cargo test`. CI runs them on
 # PRs against `main` only; local `task test-all` ignores them.
 # Requires Docker on the test host.
-integration-tests = ["sink-mqtt", "sink-nightscout", "mock-source", "dep:testcontainers", "dep:testcontainers-modules", "dep:uuid"]
+integration-tests = ["sink-mqtt", "sink-nightscout", "mock-source", "dep:testcontainers", "dep:uuid"]
 
 [dependencies]
 gluco-hub-core = { path = "../gluco-hub-core" }
@@ -72,8 +72,7 @@ rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Only compile the Docker test harness with `integration-tests`.
-testcontainers = { version = "0.27", features = ["docker-compose"], optional = true }
-testcontainers-modules = { version = "0.15", features = ["mongo"], optional = true }
+testcontainers = { version = "0.28", features = ["docker-compose"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
