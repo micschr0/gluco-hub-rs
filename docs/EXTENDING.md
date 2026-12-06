@@ -24,6 +24,22 @@ pub trait Sink: Send + Sync + 'static {
 
 The poller fetches from one `Source`, caches the latest reading, and fans it out to every configured `Sink` in parallel. Each sink fails independently; the others keep running.
 
+## Rust timestamp API
+
+`Reading::timestamp` uses `gluco_hub_core::Timestamp` in place of
+`chrono::DateTime<Utc>`. Sources can use `Timestamp::now()`,
+`Timestamp::from_unix_seconds(...)`, `Timestamp::from_unix_millis(...)` or
+convert a `jiff::Timestamp` with `Timestamp::from(...)`. The integer constructors
+return `None` for instants outside the supported range. Sinks can read Unix
+seconds or milliseconds with `unix_seconds()` or `unix_millis()`.
+Use `Timestamp::from_unix_parts(...)` when migrating callers that use
+Chrono's nanosecond or leap-second constructor.
+
+Reading JSON and stored DLQ entries still use UTC RFC 3339 strings;
+MQTT and Nightscout still use integer Unix milliseconds. LibreLink Up uses
+bundled IANA rules: a fall-back overlap selects the earlier instant and a
+spring-forward gap is rejected.
+
 ## Adding a new sink
 
 Building a complete sink takes five steps. The example below adds a sink that POSTs readings to a custom webhook.

@@ -14,7 +14,7 @@
 # /metrics). Defaults to true. Set to false for MQTT-only deployments
 # (e.g. the Home Assistant add-on): the poller + sinks still run, but
 # no TCP listener is opened. Liveness is then observable via the
-# heartbeat file `<state.dir>/.alive` (touched after every poll tick).
+# heartbeat file `<state.dir>/.alive.<source>` (touched after each source poll).
 # enabled = true
 # Address the HTTP API listens on. Ignored when enabled = false.
 bind = "0.0.0.0:8080"
