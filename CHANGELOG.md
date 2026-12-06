@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.1206.1] - 2026-12-06
+
+### Fixed
+
+- Update the `latest` and `stable` container aliases after signing a final CalVer release.
+
+## [2026.1206.0] - 2026-12-06
+
+### Changed
+
+- **Rust API:** `Reading::timestamp` now uses `gluco_hub_core::Timestamp`.
+  The service preserves HTTP and DLQ timestamp strings and the existing
+  MQTT/Nightscout epoch-millisecond fields.
+
+- Give the read-only Compose service a persistent volume for its state.
+- Persist sink deliveries that time out so they can be retried after restart.
+- Use one deterministic source for the HTTP reading, Clock View and poll status
+  when several sources feed the service.
+- Close Clock View event streams during graceful shutdown.
+- Wait for the broker's matching MQTT acknowledgement before confirming QoS 1
+  and QoS 2 readings. Retry unconfirmed readings through the configured DLQ.
+- Keep acknowledged MQTT batch progress on delivery timeout while the process
+  is running, and preserve distinct subsecond readings in the DLQ.
+
+- Staging PRs run dependency-policy and container integration checks; future Renovate
+  updates target staging and use the existing review merge gate.
+
+- Build and release tasks select explicit Cargo tool versions with locked dependencies;
+  release tasks install the selected cargo-release before running.
+
 ### Added
 
 - **`build_sinks` test coverage** — the sink-wiring entry point had no tests at
@@ -13,6 +43,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   configured sink yields exactly one router with the DLQ layer both on and off.
 
 ### Security
+
+- Use Debian 13 for the distroless runtime to ship updated glibc and OpenSSL.
+
+- Remove patient readings from metrics and service logs. When API Bearer
+  authentication is configured, Prometheus scrapes must send the token too.
 
 - **Clock View unauthenticated PHI exposure** — `/clock/state`,
   `/clock/history`, and `/clock/events` (SSE) served the same glucose value,
@@ -23,6 +58,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   HTML shell (`/clock`, `/`) stays public.
 
 ### Fixed
+
+- Per-source MQTT topics and Home Assistant entities now receive only their selected source; source-scoped retry files prevent cross-source replay after restart and preserve ambiguous legacy queues. Shared MQTT and Nightscout destinations still receive all sources.
+- **TLS advisory assessment** — distinguish rumqttc's unused legacy WebPKI error
+  type from the patched active verifier, correct operator-PEM exposure, and
+  document separate container-test maintenance exceptions. Reject vulnerable
+  WebPKI dependencies outside the reviewed rumqttc path.
 
 - **Multi-source silent data loss** — `SinkRouter` held one watermark per
   sink, but multiple `[source.sources]` entries share the same `SinkRouter`
@@ -219,7 +260,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Sink backfill via per-sink watermark** (V3) — each sink is now wrapped in a `SinkRouter` that tracks the highest reading timestamp it has successfully pushed. The fan-out only delivers strictly-newer readings per cycle. Two consequences: (a) the MQTT sink no longer republishes the full ~24 h `graphData` batch every minute — only the new reading; (b) when a sink fails, its watermark stays put and the next poll-cycle replays the missed window automatically (LLU's 24 h history covers most realistic outages — no on-disk DLQ required). New Prometheus counters `cgm_sink_filtered_total` and `cgm_sink_replayed_total` make the behaviour visible. Watermarks are in-memory and reset on restart (persisting them is tracked as part of the V3 DLQ work).
 - **Persistent dead-letter queue** (V3) — `DlqSink` sits between `SinkRouter` and the real sink. Failed pushes accumulate in a per-sink JSONL file at `<state_dir>/dlq/<sink>.jsonl` (atomic writes via `tempfile::NamedTempFile::persist`) and replay on the next successful push, surviving process restarts and outages longer than LLU's 24 h history. New config: `[state] dir` (default `./state`), `[dlq] enabled` (default `true`), `[dlq] max_entries` (default `10000` ≈ 35 days at the 5-min raster). Cap-exceeding entries drop oldest-first. Four new metrics: `cgm_dlq_enqueued_total{sink}`, `cgm_dlq_drained_total{sink}`, `cgm_dlq_evicted_total{sink}`, `cgm_dlq_size{sink}` gauge.
 
-[Unreleased]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.621.0...HEAD
+[Unreleased]: https://github.com/micschr0/gluco-hub-rs/compare/2026.1206.1...HEAD
+[2026.1206.1]: https://github.com/micschr0/gluco-hub-rs/compare/2026.1206.0...2026.1206.1
+[2026.1206.0]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.621.0...2026.1206.0
 [2026.621.0]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.607.2...v2026.621.0
 [2026.607.2]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.607.1...v2026.607.2
 [2026.607.1]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.606.0...v2026.607.1

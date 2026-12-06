@@ -16,6 +16,7 @@
 //! * Shutdown via `CancellationToken`: on Drop the token is cancelled,
 //!   the poll task best-effort publishes `online: false`, and exits.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,12 +27,15 @@ use rustls_pemfile::Item;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use gluco_hub_core::{CoreError, Reading, Sink};
+use gluco_hub_core::{CoreError, PatientId, Reading, Sink, SourceId, Timestamp};
 use rumqttc::Transport;
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::mqttbytes::v5::{LastWill, PublishProperties};
+use rumqttc::v5::mqttbytes::v5::{
+    LastWill, Packet, PubAckReason, PubCompReason, PubRecReason, PublishProperties,
+};
 use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -59,11 +63,14 @@ const CLIENT_CHANNEL_CAPACITY: usize = 16;
 /// keeps Drop responsive even if the broker is gone.
 const OFFLINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+type ReadingKey = (SourceId, PatientId, Timestamp);
+
 /// V2 MQTT sink. Construction connects (asynchronously) and spawns the
 /// EventLoop poll task; readings published via `push()` go through the
 /// client's bounded channel.
 pub struct MqttSink {
-    client: AsyncClient,
+    client: Arc<Mutex<DeliveryQueue>>,
+    confirmed: tokio::sync::Mutex<HashMap<ReadingKey, Bytes>>,
     topic_glucose: String,
     qos: QoS,
     include_patient: bool,
@@ -71,6 +78,87 @@ pub struct MqttSink {
     cancel: CancellationToken,
     _poll_task: JoinHandle<()>,
     _stats_task: JoinHandle<()>,
+}
+
+type Receipt = oneshot::Sender<bool>;
+const ACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct InFlight {
+    packet_id: u16,
+    qos: QoS,
+    receipt: Option<Receipt>,
+    deadline: tokio::time::Instant,
+}
+
+struct DeliveryQueue {
+    client: AsyncClient,
+    queued: VecDeque<(QoS, Option<Receipt>)>,
+    active: Option<InFlight>,
+}
+
+impl DeliveryQueue {
+    fn new(client: AsyncClient) -> Self {
+        Self {
+            client,
+            queued: VecDeque::new(),
+            active: None,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        topic: &str,
+        qos: QoS,
+        retain: bool,
+        payload: Bytes,
+        properties: Option<PublishProperties>,
+    ) -> Result<Option<oneshot::Receiver<bool>>, MqttError> {
+        let receipt = if let Some(properties) = properties {
+            self.client
+                .try_publish_with_properties(topic, qos, retain, payload, properties)
+                .map_err(classify_client_error)?;
+            Some(oneshot::channel())
+        } else {
+            self.client
+                .try_publish(topic, qos, retain, payload)
+                .map_err(classify_client_error)?;
+            None
+        };
+        let (sender, receiver) = receipt.map_or((None, None), |(tx, rx)| (Some(tx), Some(rx)));
+        // All publishers enqueue under this lock, including health, stats and
+        // discovery. The event loop assigns packet IDs in that same order.
+        self.queued.push_back((qos, sender));
+        Ok(receiver)
+    }
+
+    fn sent(&mut self, packet_id: u16) {
+        if let Some((qos, receipt)) = self.queued.pop_front() {
+            if qos == QoS::AtMostOnce {
+                if let Some(receipt) = receipt {
+                    let _ = receipt.send(true);
+                }
+            } else {
+                debug_assert!(self.active.is_none(), "one acknowledged publish in flight");
+                self.active = Some(InFlight {
+                    packet_id,
+                    qos,
+                    receipt,
+                    deadline: tokio::time::Instant::now() + ACK_TIMEOUT,
+                });
+            }
+        }
+    }
+
+    fn acknowledge(&mut self, packet_id: u16, qos: QoS, accepted: bool) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.packet_id == packet_id && active.qos == qos)
+            && let Some(receipt) = self.active.take().and_then(|active| active.receipt)
+        {
+            let _ = receipt.send(accepted);
+        }
+    }
 }
 
 impl MqttSink {
@@ -89,6 +177,7 @@ impl MqttSink {
         connected_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self, MqttError> {
         let (client, eventloop) = build_client(cfg, password)?;
+        let client = Arc::new(Mutex::new(DeliveryQueue::new(client)));
         let cancel = CancellationToken::new();
         let stats = Arc::new(Mutex::new(MqttStatsState::new()));
 
@@ -147,6 +236,7 @@ impl MqttSink {
 
         Ok(Self {
             client,
+            confirmed: tokio::sync::Mutex::new(HashMap::new()),
             topic_glucose: format!("{}/glucose", cfg.topic_prefix),
             qos: mqtt_qos(cfg.qos),
             include_patient: cfg.include_patient_id,
@@ -178,10 +268,23 @@ impl Sink for MqttSink {
             return Ok(());
         }
 
+        // Keep acknowledgements across cancellation of a partially sent batch.
+        // shortcut: progress is in memory; persist acknowledgements if replay on restart becomes unacceptable.
+        let mut confirmed = self.confirmed.lock().await;
+        let sources: HashSet<_> = readings.iter().map(|r| &r.source_id).collect();
+        let keys: HashSet<_> = readings
+            .iter()
+            .map(|r| (r.source_id.clone(), r.patient_id.clone(), r.timestamp))
+            .collect();
+        confirmed.retain(|key, _| !sources.contains(&key.0) || keys.contains(key));
         let props = glucose_publish_properties();
-        let mut published: u64 = 0;
 
         for reading in readings {
+            let key = (
+                reading.source_id.clone(),
+                reading.patient_id.clone(),
+                reading.timestamp,
+            );
             let payload = wire::glucose_payload(reading, self.include_patient);
             let bytes = serde_json::to_vec(&payload).map_err(|e| {
                 self.stats
@@ -195,43 +298,51 @@ impl Sink for MqttSink {
                     .to_string(),
                 }
             })?;
+            let bytes = Bytes::from(bytes);
+            if confirmed.get(&key) == Some(&bytes) {
+                continue;
+            }
 
-            if let Err(e) = self
+            let receipt = self
                 .client
-                .publish_with_properties(
-                    self.topic_glucose.clone(),
+                .lock()
+                .expect("MQTT publish queue poisoned")
+                .publish(
+                    &self.topic_glucose,
                     self.qos,
-                    /* retain = */ false,
-                    bytes,
-                    props.clone(),
-                )
-                .await
-            {
-                // Stamp the partial success before bubbling up so a
-                // mid-batch failure does not lose the count.
-                if published > 0 {
-                    self.stats
-                        .lock()
-                        .expect("mqtt stats mutex poisoned")
-                        .record_publish(published);
-                }
+                    false,
+                    bytes.clone(),
+                    Some(props.clone()),
+                );
+            let delivery = match receipt {
+                Ok(Some(receipt)) => match receipt.await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(MqttError::Protocol {
+                        message: "broker rejected publish".into(),
+                    }),
+                    Err(_) => Err(MqttError::Channel {
+                        message: "connection lost before publish completed".into(),
+                    }),
+                },
+                Ok(None) => unreachable!("measurement publishes always request a receipt"),
+                Err(error) => Err(error),
+            };
+            if let Err(e) = delivery {
                 self.stats
                     .lock()
                     .expect("mqtt stats mutex poisoned")
                     .record_publish_error();
                 return Err(CoreError::Sink {
-                    message: classify_client_error(e).to_string(),
+                    message: e.to_string(),
                 });
             }
-            published += 1;
-        }
-
-        if published > 0 {
+            confirmed.insert(key, bytes);
             self.stats
                 .lock()
                 .expect("mqtt stats mutex poisoned")
-                .record_publish(published);
+                .record_publish(1);
         }
+        confirmed.retain(|key, _| !sources.contains(&key.0));
 
         debug!(
             count = readings.len(),
@@ -349,6 +460,9 @@ fn build_client(
         opts.set_transport(Transport::tls_with_config(tls));
     }
 
+    // Keep QoS 2 packet identifiers reserved until PUBCOMP, and correlate
+    // delivery events without letting later publishes reuse a live ID.
+    opts.set_outgoing_inflight_upper_limit(1);
     let (client, eventloop) = AsyncClient::new(opts, CLIENT_CHANNEL_CAPACITY);
     Ok((client, eventloop))
 }
@@ -375,7 +489,7 @@ fn glucose_publish_properties() -> PublishProperties {
 /// rumqttc itself does no spacing.
 async fn run_poll_loop(
     mut eventloop: EventLoop,
-    client: AsyncClient,
+    client: Arc<Mutex<DeliveryQueue>>,
     health_topic: String,
     discovery: Vec<DiscoveryPublish>,
     cancel: CancellationToken,
@@ -385,7 +499,23 @@ async fn run_poll_loop(
     let mut backoff = BACKOFF_INITIAL;
 
     loop {
+        let deadline = client
+            .lock()
+            .expect("MQTT publish queue poisoned")
+            .active
+            .as_ref()
+            .map(|active| active.deadline);
         tokio::select! {
+            _ = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                warn!("MQTT acknowledgement timed out; reconnecting");
+                reset_connection(&client, &mut eventloop, connected_flag.as_deref());
+            }
             _ = cancel.cancelled() => {
                 info!("mqtt poll loop: shutdown requested");
                 // Best-effort offline marker. `client.publish()` only
@@ -395,7 +525,7 @@ async fn run_poll_loop(
                 // queued publish is lost — so drain a few iterations
                 // here, capped by `OFFLINE_DRAIN_TIMEOUT`, to give the
                 // outgoing PUBLISH (and its PubAck) a chance to flush.
-                if publish_health(&client, &health_topic, false).await.is_ok() {
+                if publish_health(&client, &health_topic, false).is_ok() {
                     let drain = async {
                         loop {
                             match eventloop.poll().await {
@@ -414,48 +544,59 @@ async fn run_poll_loop(
             event = eventloop.poll() => {
                 match event {
                     Ok(Event::Incoming(packet)) => {
-                        if matches!(packet, rumqttc::v5::mqttbytes::v5::Packet::ConnAck(_)) {
-                            backoff = BACKOFF_INITIAL;
-                            stats
-                                .lock()
-                                .expect("mqtt stats mutex poisoned")
-                                .record_connect();
-                            if let Some(ref flag) = connected_flag {
-                                flag.store(true, Ordering::Relaxed);
+                        match packet {
+                            Packet::PubAck(ack) => client.lock().expect("MQTT publish queue poisoned")
+                                .acknowledge(ack.pkid, QoS::AtLeastOnce,
+                                    matches!(ack.reason, PubAckReason::Success | PubAckReason::NoMatchingSubscribers)),
+                            Packet::PubComp(ack) => {
+                                let accepted = ack.reason == PubCompReason::Success;
+                                client.lock().expect("MQTT publish queue poisoned")
+                                    .acknowledge(ack.pkid, QoS::ExactlyOnce, accepted);
+                                if !accepted {
+                                    reset_connection(&client, &mut eventloop, connected_flag.as_deref());
+                                }
                             }
-                            info!("mqtt connected");
-                            if let Err(e) = publish_health(&client, &health_topic, true).await {
-                                warn!(
-                                    error_code = e.code(),
-                                    error = %e,
-                                    "mqtt: failed to publish online health"
-                                );
+                            Packet::PubRec(ack) if !matches!(ack.reason, PubRecReason::Success | PubRecReason::NoMatchingSubscribers) => {
+                                client.lock().expect("MQTT publish queue poisoned")
+                                    .acknowledge(ack.pkid, QoS::ExactlyOnce, false);
+                                reset_connection(&client, &mut eventloop, connected_flag.as_deref());
                             }
-                            // HA auto-discovery: retained, QoS 1, idempotent
-                            // across reconnects. A failed publish on one
-                            // entity is logged but does not stop the others
-                            // from publishing or break the connect path —
-                            // the next ConnAck retries.
-                            for d in &discovery {
-                                if let Err(e) = publish_discovery(&client, d).await {
+                            Packet::ConnAck(_) => {
+                                backoff = BACKOFF_INITIAL;
+                                stats.lock().expect("mqtt stats mutex poisoned").record_connect();
+                                if let Some(ref flag) = connected_flag {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                                info!("mqtt connected");
+                                if let Err(e) = publish_health(&client, &health_topic, true) {
                                     warn!(
                                         error_code = e.code(),
                                         error = %e,
-                                        topic = %d.topic,
-                                        "mqtt: failed to publish HA discovery config"
+                                        "mqtt: failed to publish online health"
                                     );
-                                } else {
-                                    debug!(topic = %d.topic, "mqtt: HA discovery published");
+                                }
+                                // Each reconnect retries the independent retained discovery entries.
+                                for d in &discovery {
+                                    if let Err(e) = publish_discovery(&client, d) {
+                                        warn!(
+                                            error_code = e.code(),
+                                            error = %e,
+                                            topic = %d.topic,
+                                            "mqtt: failed to queue HA discovery config"
+                                        );
+                                    }
                                 }
                             }
+                            _ => {}
                         }
+                    }
+                    Ok(Event::Outgoing(rumqttc::Outgoing::Publish(packet_id))) => {
+                        client.lock().expect("MQTT publish queue poisoned").sent(packet_id);
                     }
                     Ok(Event::Outgoing(_)) => {}
                     Err(ref e) => {
                         let classified = classify_connection_error(e);
-                        if let Some(ref flag) = connected_flag {
-                            flag.store(false, Ordering::Relaxed);
-                        }
+                        reset_connection(&client, &mut eventloop, connected_flag.as_deref());
                         warn!(
                             error_code = classified.code(),
                             error = %classified,
@@ -477,12 +618,27 @@ async fn run_poll_loop(
     info!("mqtt poll loop: exited");
 }
 
+fn reset_connection(
+    client: &Mutex<DeliveryQueue>,
+    eventloop: &mut EventLoop,
+    connected_flag: Option<&AtomicBool>,
+) {
+    if let Some(flag) = connected_flag {
+        flag.store(false, Ordering::Relaxed);
+    }
+    let (fresh_client, fresh_loop) =
+        AsyncClient::new(eventloop.options.clone(), CLIENT_CHANNEL_CAPACITY);
+    // Drop old receipts and old pending requests together before using new packet IDs.
+    *client.lock().expect("MQTT publish queue poisoned") = DeliveryQueue::new(fresh_client);
+    *eventloop = fresh_loop;
+}
+
 /// Periodic publisher for the `<prefix>/_stats` topic. Ticks every
 /// `interval`, snapshots the live counters, and publishes the JSON
 /// payload retained at QoS 1. A failed publish is logged but does not
 /// terminate the task — the next tick will retry with the latest snapshot.
 async fn run_stats_loop(
-    client: AsyncClient,
+    client: Arc<Mutex<DeliveryQueue>>,
     topic: String,
     interval: Duration,
     cancel: CancellationToken,
@@ -518,16 +674,15 @@ async fn run_stats_loop(
                         continue;
                     }
                 };
-                if let Err(e) = client
+                if let Err(classified) = client.lock().expect("MQTT publish queue poisoned")
                     .publish(
                         &topic,
                         QoS::AtLeastOnce,
                         /* retain = */ true,
                         Bytes::from(bytes),
+                        None,
                     )
-                    .await
                 {
-                    let classified = classify_client_error(e);
                     warn!(
                         error_code = classified.code(),
                         error = %classified,
@@ -540,20 +695,26 @@ async fn run_stats_loop(
     }
 }
 
-async fn publish_health(client: &AsyncClient, topic: &str, online: bool) -> Result<(), MqttError> {
+fn publish_health(
+    client: &Mutex<DeliveryQueue>,
+    topic: &str,
+    online: bool,
+) -> Result<(), MqttError> {
     let payload =
         serde_json::to_vec(&wire::health_payload(online)).map_err(|e| MqttError::Payload {
             message: format!("serialise health: {e}"),
         })?;
     client
+        .lock()
+        .expect("MQTT publish queue poisoned")
         .publish(
             topic,
             QoS::AtLeastOnce,
             /* retain = */ true,
             Bytes::from(payload),
+            None,
         )
-        .await
-        .map_err(classify_client_error)
+        .map(|_| ())
 }
 
 /// Pre-serialised HA discovery config + its destination topic. Held in
@@ -565,19 +726,21 @@ struct DiscoveryPublish {
     payload: Bytes,
 }
 
-async fn publish_discovery(
-    client: &AsyncClient,
+fn publish_discovery(
+    client: &Mutex<DeliveryQueue>,
     discovery: &DiscoveryPublish,
 ) -> Result<(), MqttError> {
     client
+        .lock()
+        .expect("MQTT publish queue poisoned")
         .publish(
-            discovery.topic.clone(),
+            &discovery.topic,
             QoS::AtLeastOnce,
             /* retain = */ true,
             discovery.payload.clone(),
+            None,
         )
-        .await
-        .map_err(classify_client_error)
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -598,11 +761,12 @@ mod tests {
     use tokio::sync::mpsc;
 
     use bytes::BytesMut;
-    use chrono::Utc;
     use futures::{SinkExt as _, StreamExt as _};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, Sink as _, SourceId, Trend};
     use rumqttc::v5::mqttbytes::v5::{
-        Codec, ConnAck, ConnectReturnCode, Packet, PingResp, PubAck, Publish as PublishPkt,
+        Codec, ConnAck, ConnectReturnCode, Packet, PingResp, PubAck, PubComp, PubRec,
+        Publish as PublishPkt,
     };
     use serde_json::Value;
     use tokio_util::codec::Framed;
@@ -610,6 +774,261 @@ mod tests {
     use crate::config::{MqttGlucoseUnit, MqttQos, MqttSinkConfig};
 
     use super::{MqttSink, build_client};
+
+    async fn accept_test_connection(
+        listener: &TcpListener,
+    ) -> Framed<tokio::net::TcpStream, Codec> {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut connection = Framed::new(
+            stream,
+            Codec {
+                max_incoming_size: Some(1024 * 1024),
+                max_outgoing_size: Some(1024 * 1024),
+            },
+        );
+        assert!(matches!(
+            next_packet(&mut connection).await,
+            Packet::Connect(..)
+        ));
+        connection
+            .send(Packet::ConnAck(ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+                properties: None,
+            }))
+            .await
+            .unwrap();
+        let Packet::Publish(health) = next_packet(&mut connection).await else {
+            panic!("expected health")
+        };
+        assert!(health.topic.ends_with(b"/_health"));
+        connection
+            .send(Packet::PubAck(PubAck::new(health.pkid, None)))
+            .await
+            .unwrap();
+        connection
+    }
+
+    async fn next_packet(connection: &mut Framed<tokio::net::TcpStream, Codec>) -> Packet {
+        tokio::time::timeout(Duration::from_secs(3), connection.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn interrupted_qos1_publish_does_not_drain_durable_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = std::sync::Arc::new(
+            MqttSink::new(
+                &cfg(listener.local_addr().unwrap().port(), "test", 60),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let queue = std::sync::Arc::new(crate::dlq::DlqSink::open(sink, state.path(), 50).unwrap());
+        let mut connection = accept_test_connection(&listener).await;
+        let mut push = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.push(&[one_reading()]).await }
+        });
+        let Packet::Publish(reading) = next_packet(&mut connection).await else {
+            panic!("expected reading")
+        };
+        assert!(reading.topic.ends_with(b"/glucose"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut push)
+                .await
+                .is_err()
+        );
+        drop(connection);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), push)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(state.path().join("dlq/mqtt.jsonl").is_file());
+
+        let mut reconnected = accept_test_connection(&listener).await;
+        let replay = tokio::spawn(async move { queue.push(&[]).await });
+        let Packet::Publish(reading) = next_packet(&mut reconnected).await else {
+            panic!("expected replay")
+        };
+        assert!(reading.topic.ends_with(b"/glucose"));
+        reconnected
+            .send(Packet::PubAck(PubAck::new(reading.pkid, None)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), replay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!state.path().join("dlq/mqtt.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_retries_unconfirmed_and_corrected_readings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = std::sync::Arc::new(
+            MqttSink::new(
+                &cfg(listener.local_addr().unwrap().port(), "test", 60),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut connection = accept_test_connection(&listener).await;
+        let first = one_reading();
+        let mut second = first.clone();
+        second.timestamp =
+            Timestamp::from_unix_seconds(first.timestamp.unix_seconds() + 1).unwrap();
+        let mut third = second.clone();
+        third.timestamp =
+            Timestamp::from_unix_seconds(second.timestamp.unix_seconds() + 1).unwrap();
+        let mut batch = [first, second, third];
+        let push = tokio::spawn({
+            let sink = sink.clone();
+            let batch = batch.clone();
+            async move { sink.push(&batch).await }
+        });
+        let Packet::Publish(first) = next_packet(&mut connection).await else {
+            panic!("expected first reading");
+        };
+        connection
+            .send(Packet::PubAck(PubAck::new(first.pkid, None)))
+            .await
+            .unwrap();
+        let Packet::Publish(second) = next_packet(&mut connection).await else {
+            panic!("expected second reading");
+        };
+        connection
+            .send(Packet::PubAck(PubAck::new(second.pkid, None)))
+            .await
+            .unwrap();
+        let Packet::Publish(third) = next_packet(&mut connection).await else {
+            panic!("expected third reading");
+        };
+        push.abort();
+        assert!(push.await.unwrap_err().is_cancelled());
+        connection
+            .send(Packet::PubAck(PubAck::new(third.pkid, None)))
+            .await
+            .unwrap();
+
+        batch[1].glucose = GlucoseMgDl::new(171.0).unwrap();
+        let retry = tokio::spawn(async move { sink.push(&batch).await });
+        let Packet::Publish(corrected) = next_packet(&mut connection).await else {
+            panic!("expected corrected reading");
+        };
+        let payload: Value = serde_json::from_slice(&corrected.payload).unwrap();
+        assert_eq!(payload["mgdl"], 171.0);
+        connection
+            .send(Packet::PubAck(PubAck::new(corrected.pkid, None)))
+            .await
+            .unwrap();
+        let Packet::Publish(retried) = next_packet(&mut connection).await else {
+            panic!("expected replay");
+        };
+        assert_eq!(retried.payload, third.payload);
+        connection
+            .send(Packet::PubAck(PubAck::new(retried.pkid, None)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn qos2_waits_for_pubcomp_after_pubrec() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = cfg(listener.local_addr().unwrap().port(), "test", 60);
+        config.qos = MqttQos::ExactlyOnce;
+        let sink = MqttSink::new(&config, None, None).unwrap();
+        let mut connection = accept_test_connection(&listener).await;
+        let mut push = tokio::spawn(async move { sink.push(&[one_reading()]).await });
+        let Packet::Publish(reading) = next_packet(&mut connection).await else {
+            panic!("expected reading")
+        };
+        connection
+            .send(Packet::PubRec(PubRec::new(reading.pkid, None)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_packet(&mut connection).await,
+            Packet::PubRel(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut push)
+                .await
+                .is_err()
+        );
+        connection
+            .send(Packet::PubComp(PubComp::new(reading.pkid, None)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), push)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn qos0_completes_when_sent_without_waiting_for_an_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = cfg(listener.local_addr().unwrap().port(), "test", 60);
+        config.qos = MqttQos::AtMostOnce;
+        let sink = MqttSink::new(&config, None, None).unwrap();
+        let mut connection = accept_test_connection(&listener).await;
+        let push = tokio::spawn(async move { sink.push(&[one_reading()]).await });
+        let Packet::Publish(reading) = next_packet(&mut connection).await else {
+            panic!("expected reading")
+        };
+        assert!(reading.topic.ends_with(b"/glucose"));
+        assert_eq!(reading.pkid, 0);
+        tokio::time::timeout(Duration::from_secs(3), push)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_qos1_publish_returns_delivery_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = MqttSink::new(
+            &cfg(listener.local_addr().unwrap().port(), "test", 60),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut connection = accept_test_connection(&listener).await;
+        let push = tokio::spawn(async move { sink.push(&[one_reading()]).await });
+        let Packet::Publish(reading) = next_packet(&mut connection).await else {
+            panic!("expected reading");
+        };
+        let mut ack = PubAck::new(reading.pkid, None);
+        ack.reason = super::PubAckReason::NotAuthorized;
+        connection.send(Packet::PubAck(ack)).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), push)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("broker rejected publish"));
+    }
 
     /// Spin a single-connection MQTT v5 stub broker on `127.0.0.1:0`.
     /// Returns the bound port and a receiver of every received PUBLISH
@@ -698,11 +1117,125 @@ mod tests {
         }
     }
 
+    // Public test identity only; never trust or deploy this key/certificate.
+    const TLS_CERT: &[u8] = include_bytes!("../../../tests/fixtures/tls/untrusted-cert.pem");
+    const TLS_KEY: &[u8] = include_bytes!("../../../tests/fixtures/tls/untrusted-key.pem");
+
+    fn init_tls_test_provider() {
+        // Dev-only testcontainers enables ring alongside production's AWS-LC.
+        // Match the production provider when testing without an HTTP client.
+        let _ =
+            rumqttc::tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_untrusted_broker_with_handshake_error() {
+        use rumqttc::tokio_rustls::{TlsAcceptor, rustls};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+
+        init_tls_test_provider();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(TLS_CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(TLS_KEY).unwrap(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = cfg(listener.local_addr().unwrap().port(), "tls-test", 0);
+        config.tls = true;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await
+        });
+        let (_client, mut eventloop) = build_client(&config, None).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), eventloop.poll())
+            .await
+            .expect("TLS handshake must finish")
+            .expect_err("untrusted broker must be rejected");
+        assert!(
+            matches!(
+                super::classify_connection_error(&error),
+                super::MqttError::TlsHandshake { .. }
+            ),
+            "expected MQTT002, got {error:?}"
+        );
+        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    fn mtls_config(cert: &[u8], key: &[u8]) -> (MqttSinkConfig, tempfile::TempDir) {
+        init_tls_test_provider();
+        let files = tempfile::tempdir().unwrap();
+        let cert_path = files.path().join("cert.pem");
+        let key_path = files.path().join("key.pem");
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        let mut config = cfg(8883, "mtls-test", 0);
+        config.tls = true;
+        config.client_cert_file = Some(cert_path.to_str().unwrap().into());
+        config.client_key_file = Some(key_path.to_str().unwrap().into());
+        (config, files)
+    }
+
+    #[test]
+    fn mtls_loads_operator_certificate_and_private_key() {
+        let (config, _files) = mtls_config(TLS_CERT, TLS_KEY);
+        let (_, eventloop) = build_client(&config, None).unwrap();
+        let rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Rustls(tls)) =
+            eventloop.options.transport()
+        else {
+            panic!("mTLS must use the rustls configuration");
+        };
+        assert!(tls.client_auth_cert_resolver.has_certs());
+    }
+
+    #[test]
+    fn mtls_rejects_missing_certificate_file() {
+        let (config, files) = mtls_config(TLS_CERT, TLS_KEY);
+        std::fs::remove_file(files.path().join("cert.pem")).unwrap();
+        let error = build_client(&config, None)
+            .err()
+            .expect("missing certificate");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("read client certificate"));
+    }
+
+    #[test]
+    fn mtls_rejects_malformed_certificate() {
+        let (config, _files) = mtls_config(
+            b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----",
+            TLS_KEY,
+        );
+        let error = build_client(&config, None)
+            .err()
+            .expect("malformed certificate");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("parse client certificate"));
+    }
+
+    #[test]
+    fn mtls_rejects_certificate_instead_of_private_key() {
+        let (config, _files) = mtls_config(TLS_CERT, TLS_CERT);
+        let error = build_client(&config, None)
+            .err()
+            .expect("certificate is not a key");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("no private key found"));
+    }
+
     fn one_reading() -> Reading {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             glucose: GlucoseMgDl::new(123.0).unwrap(),
             trend: Trend::Flat,
         }

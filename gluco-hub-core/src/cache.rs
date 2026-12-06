@@ -47,14 +47,14 @@ impl ReadingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Timestamp;
     use crate::model::{GlucoseMgDl, PatientId, SourceId, Trend};
-    use chrono::{TimeZone, Utc};
 
     fn reading(secs: i64, value: f64) -> Reading {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("primary").unwrap(),
-            timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
             glucose: GlucoseMgDl::new(value).unwrap(),
             trend: Trend::Flat,
         }

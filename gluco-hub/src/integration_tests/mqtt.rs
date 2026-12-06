@@ -9,7 +9,6 @@
 
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
 use gluco_hub_core::Sink;
 use serde_json::Value;
 
@@ -256,7 +255,7 @@ async fn discovery_silent_when_disabled() {
 async fn reading_timestamp_round_trips_unchanged() {
     // Sanity: a fresh-timestamp reading produces a payload whose `ts`
     // field round-trips back to the same millisecond. Catches subtle
-    // serde / chrono drift if either gets re-version-bumped.
+    // serialization or timestamp drift.
     let broker = start_mosquitto().await.expect("start mosquitto");
     let (host, port) = broker.broker_addr();
     let client_id = unique_id("rtrip");
@@ -268,11 +267,10 @@ async fn reading_timestamp_round_trips_unchanged() {
 
     let sink = MqttSink::new(&cfg(&host, port, &client_id, &prefix), None, None).expect("sink");
 
-    let ts_secs = Utc
-        .with_ymd_and_hms(2026, 5, 14, 12, 0, 0)
-        .single()
+    let ts_secs = "2026-05-14T12:00:00Z"
+        .parse::<jiff::Timestamp>()
         .unwrap()
-        .timestamp();
+        .as_second();
     sink.push(&[reading(ts_secs, 110.0)]).await.expect("push");
 
     let pkt = wait_for_topic(

@@ -82,7 +82,7 @@ async fn one_reading_fans_out_to_both_ns_and_mqtt() {
     let mqtt_router = Arc::new(SinkRouter::new(mqtt_dlq));
 
     // -- Fan-out one fresh reading.
-    let ts = chrono::Utc::now().timestamp() - 60;
+    let ts = gluco_hub_core::Timestamp::now().unix_seconds() - 60;
     let r = reading(ts, 124.0);
     let (_ns_outcome, ns_result) = ns_router
         .push_filtered("itest", std::slice::from_ref(&r))
@@ -168,7 +168,7 @@ async fn watermark_drops_duplicates_across_both_sinks_in_steady_state() {
 
     // Same batch fired twice. The first time everything goes through;
     // the second time the watermark filters all of it.
-    let now = chrono::Utc::now().timestamp();
+    let now = gluco_hub_core::Timestamp::now().unix_seconds();
     let batch: Vec<_> = (0..3)
         .map(|i| reading(now - 60 - (i as i64) * 30, 100.0 + (i as f64) * 5.0))
         .collect();

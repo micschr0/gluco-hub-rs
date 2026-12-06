@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.26@sha256:ecfaec9ed6d810b56388c508f4121597bfbba70d41a6dfeee4d8cad5f295fc32
+# syntax=docker/dockerfile:1.28@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 #
 # Multi-stage build for gluco-hub.
 #
@@ -41,7 +41,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends cmake
 
-RUN cargo install cargo-chef --locked && cargo install cargo-auditable --locked
+RUN cargo install cargo-chef --version 0.1.78 --locked \
+    && cargo install cargo-auditable --version 0.7.7 --locked
 
 WORKDIR /src
 
@@ -84,12 +85,13 @@ ARG GLUCO_HUB_GIT_SHA=unknown
 RUN GLUCO_HUB_GIT_SHA="${GLUCO_HUB_GIT_SHA}" \
     cargo auditable build --release --locked \
     --features "source-llu sink-nightscout sink-mqtt" \
-    --bin gluco-hub
+    --bin gluco-hub \
+    && mkdir -p /src/runtime/state
 
 # ── Stage 4: runtime ───────────────────────────────────────────────────────────
 # Distroless `cc` provides glibc + ca-certificates; no shell, no package manager.
-# renovate: datasource=docker depName=gcr.io/distroless/cc-debian12
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# renovate: datasource=docker depName=gcr.io/distroless/cc-debian13
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 
 WORKDIR /app
 
@@ -104,6 +106,7 @@ LABEL org.opencontainers.image.title="gluco-hub" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 COPY --from=build /src/target/release/gluco-hub /usr/local/bin/gluco-hub
+COPY --from=build --chown=65532:65532 /src/runtime /app
 
 # `:nonroot` user is uid 65532; documented for orchestrators that
 # need to set fsGroup on mounted secrets / config volumes.

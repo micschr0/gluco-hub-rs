@@ -26,6 +26,9 @@ mod integration_tests;
 #[cfg(all(test, feature = "source-llu", feature = "sink-nightscout"))]
 mod e2e_tests;
 
+#[cfg(all(test, feature = "sink-mqtt", feature = "sink-nightscout"))]
+mod sink_routing_tests;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gluco-hub",
@@ -176,8 +179,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(()) => Ok(ExitCode::SUCCESS),
             Err(e) => {
                 let txt = format!("{e:#}");
-                error!(error = %txt, "llu dryrun failed");
-                Ok(classify_by_prefix(&txt, DRYRUN_EXIT_TABLE))
+                let exit_code = classify_by_prefix(&txt, DRYRUN_EXIT_TABLE);
+                error!(?exit_code, "llu dryrun failed");
+                Ok(exit_code)
             }
         },
         #[cfg(feature = "sink-nightscout")]
@@ -185,8 +189,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(()) => Ok(ExitCode::SUCCESS),
             Err(e) => {
                 let txt = format!("{e:#}");
-                error!(error = %txt, "ns dryrun failed");
-                Ok(classify_by_prefix(&txt, NSDRYRUN_EXIT_TABLE))
+                let exit_code = classify_by_prefix(&txt, NSDRYRUN_EXIT_TABLE);
+                error!(?exit_code, "ns dryrun failed");
+                Ok(exit_code)
             }
         },
     }
@@ -248,7 +253,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
     let mqtt_connected: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let dlq_depth: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let sources = build_default_source(&cfg)?;
-    let source_names: Vec<String> = sources.iter().map(|(n, _)| n.clone()).collect();
+    let mut source_names: Vec<String> = sources.iter().map(|(n, _)| n.clone()).collect();
+    source_names.sort_unstable();
     let sinks = build_sinks(
         &cfg,
         &source_names,
@@ -259,7 +265,9 @@ async fn serve(cfg: config::Config) -> Result<()> {
     // Only advertise MQTT/DLQ state when those features are actually enabled.
     let mqtt_connected_state = cfg.sink.mqtt.is_some().then(|| Arc::clone(&mqtt_connected));
     let dlq_depth_state = cfg.dlq.enabled.then(|| Arc::clone(&dlq_depth));
+    let (begin_shutdown, shutdown) = tokio::sync::watch::channel(false);
     let state = api::AppState {
+        shutdown: Some(shutdown),
         cache: cache.clone(),
         metrics_handle,
         bearer_token,
@@ -284,7 +292,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
     }
     if !sources.is_empty() {
         let interval = Duration::from_secs(cfg.poller.interval_secs);
-        let cache_for_poller = cache.clone();
+        let primary = source_names.first();
         let sinks_for_poller = sinks.clone();
         let heartbeat_base = cfg.state.dir.clone();
 
@@ -295,7 +303,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         };
 
         for (name, source) in sources {
-            let cache = cache_for_poller.clone();
+            let cache = (Some(&name) == primary).then(|| cache.clone());
             let sinks = sinks_for_poller.clone();
             let heartbeat_path = Some(heartbeat_base.join(format!(".alive.{name}")));
             let ps_tx = poll_status_tx_for_poller.clone();
@@ -322,7 +330,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
 
     if !cfg.http.enabled {
         info!(
-            heartbeat = %cfg.state.dir.join(".alive").display(),
+            state_dir = %cfg.state.dir.display(),
             "http server disabled; liveness via heartbeat file. \
              Waiting for shutdown signal."
         );
@@ -338,7 +346,10 @@ async fn serve(cfg: config::Config) -> Result<()> {
     info!(addr = %cfg.http.bind, "http server listening");
 
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = begin_shutdown.send(true);
+        })
         .await
         .context("http server")?;
     Ok(())
@@ -441,24 +452,19 @@ fn build_llu_client_and_creds(
 }
 
 #[cfg(feature = "source-llu")]
-fn resolve_source_tz(llu: &config::LluSourceConfig) -> Result<chrono_tz::Tz> {
-    llu.timezone
-        .as_deref()
-        .unwrap_or("UTC")
-        .parse()
-        .with_context(|| {
-            format!(
-                "invalid IANA timezone in [source.llu] timezone: {:?}",
-                llu.timezone
-            )
-        })
+fn resolve_source_tz(llu: &config::LluSourceConfig) -> Result<jiff::tz::TimeZone> {
+    jiff::tz::TimeZone::get(llu.timezone.as_deref().unwrap_or("UTC")).with_context(|| {
+        format!(
+            "invalid IANA timezone in [source.llu] timezone: {:?}",
+            llu.timezone
+        )
+    })
 }
 
 /// Build an `LluSource` and immediately erase it behind `Arc<dyn Source>`
 /// for the poller's `Vec<(String, Arc<dyn Source>)>`.
 #[cfg(feature = "source-llu")]
 fn build_llu_source(name: &str, llu: &config::LluSourceConfig) -> Result<Arc<dyn Source>> {
-    use chrono_tz::Tz;
     use gluco_hub_core::{PatientId, SourceId};
     use sources::llu::source::{ConnectionSelection, LluSource};
 
@@ -472,13 +478,13 @@ fn build_llu_source(name: &str, llu: &config::LluSourceConfig) -> Result<Arc<dyn
     // Validator already accepted this string as a real IANA zone; the call
     // below is a defensive double-check rather than a real fallible step.
     // Default `UTC` keeps behaviour stable for deployments that never set it.
-    let source_tz: Tz = resolve_source_tz(llu)?;
+    let source_tz = resolve_source_tz(llu)?;
     let id = SourceId::new(name).context("build SourceId")?;
     info!(
         source = %name,
         region = ?creds.region,
         llu_version = %resolved_version,
-        source_tz = %source_tz,
+        source_tz = llu.timezone.as_deref().unwrap_or("UTC"),
         "llu source configured"
     );
     Ok(Arc::new(LluSource::new(
@@ -527,7 +533,7 @@ async fn dryrun(cfg: &config::Config) -> Result<()> {
     let graph = client.graph(&tokens, region, &pid).await?;
 
     let source_tz = resolve_source_tz(llu)?;
-    let latest = sources::llu::mapping::newest_measurement(&graph.data.graph_data, source_tz).map(
+    let latest = sources::llu::mapping::newest_measurement(&graph.data.graph_data, &source_tz).map(
         |(t, m)| {
             serde_json::json!({
                 "mgdl": m.value_in_mg_per_dl,
@@ -573,7 +579,7 @@ async fn nsdryrun(cfg: &config::Config) -> Result<()> {
 
     info!(base_url = %ns.base_url, "ns dryrun: probing /api/v1/entries.json");
     let last_ms = client.fetch_last_entry_date().await?;
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = gluco_hub_core::Timestamp::now().unix_millis();
     let age_secs = last_ms.map(|d| (now_ms - d) / 1_000);
 
     let summary = serde_json::json!({
@@ -619,13 +625,19 @@ fn write_heartbeat(path: &std::path::Path) -> std::io::Result<()> {
 async fn poll_loop_single(
     name: String,
     source: Arc<dyn Source>,
-    cache: ReadingCache,
+    cache: Option<ReadingCache>,
     sinks: Vec<Arc<sink_router::SinkRouter>>,
     interval: Duration,
     heartbeat_path: Option<PathBuf>,
     poll_status_tx: std::sync::Arc<tokio::sync::watch::Sender<poll_status::PollStatus>>,
     clock_sink: api::ClockSink,
 ) {
+    // Select by configured poller name: the mock fixture's ID is "mock"
+    // while its poller is named "default". Watermarks still use the source ID.
+    let sinks: Vec<_> = sinks
+        .into_iter()
+        .filter(|sink| sink.accepts_source(&name))
+        .collect();
     let source_id = source.id().as_str().to_string();
     let sink_timeout = sink_push_timeout(interval);
     let poll_interval_secs = interval.as_secs();
@@ -637,9 +649,9 @@ async fn poll_loop_single(
     // fetch; `last_poll_attempt_at` is set unconditionally each iteration.
     // `last_poll_failed_at` is set on error/timeout and cleared on success so
     // `llu.connected` reflects the most recent poll outcome.
-    let mut last_poll_attempt_at: Option<chrono::DateTime<chrono::Utc>>;
-    let mut last_successful_reading_at: Option<chrono::DateTime<chrono::Utc>> = None;
-    let mut last_poll_failed_at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut last_poll_attempt_at;
+    let mut last_successful_reading_at = None;
+    let mut last_poll_failed_at = None;
 
     // Previous glucose value (mg/dL), retained across iterations so the Clock
     // View SSE event can carry a delta. The single-slot `ReadingCache` keeps
@@ -650,7 +662,7 @@ async fn poll_loop_single(
         ticker.tick().await;
 
         // Record attempt timestamp before the fetch.
-        last_poll_attempt_at = Some(chrono::Utc::now());
+        last_poll_attempt_at = Some(gluco_hub_core::Timestamp::now());
 
         let fetch_result = tokio::time::timeout(sink_timeout, source.fetch_latest()).await;
         match fetch_result {
@@ -666,7 +678,7 @@ async fn poll_loop_single(
                     timeout_secs = sink_timeout.as_secs(),
                     "source fetch timed out",
                 );
-                last_poll_failed_at = Some(chrono::Utc::now());
+                last_poll_failed_at = Some(gluco_hub_core::Timestamp::now());
             }
             Ok(Err(e)) => {
                 ::metrics::counter!(
@@ -678,59 +690,32 @@ async fn poll_loop_single(
                     source = %name,
                     error_code = e.error_code(),
                     source_id = %source_id,
-                    error = %e,
                     "source fetch failed",
                 );
-                last_poll_failed_at = Some(chrono::Utc::now());
+                last_poll_failed_at = Some(gluco_hub_core::Timestamp::now());
             }
             Ok(Ok(batch)) => {
                 let count = batch.len();
-                let newest = batch.iter().max_by_key(|r| r.timestamp).cloned();
-                cache.update(&batch);
                 ::metrics::counter!(
                     metrics::COUNTER_FETCH_SUCCESS,
                     "source_id" => source_id.clone(),
                 )
                 .increment(1);
-                ::metrics::counter!(metrics::COUNTER_CACHE_UPDATES).increment(1);
-                let newest_log = newest.as_ref().map(|r| {
-                    (
-                        r.glucose.get(),
-                        r.timestamp.to_rfc3339(),
-                        (chrono::Utc::now() - r.timestamp).num_seconds(),
-                    )
+                let newest = cache.as_ref().and_then(|cache| {
+                    if batch.is_empty() {
+                        return None;
+                    }
+                    cache.update(&batch);
+                    ::metrics::counter!(metrics::COUNTER_CACHE_UPDATES).increment(1);
+                    cache.latest()
                 });
-                if let Some(latest) = newest.as_ref() {
-                    ::metrics::gauge!(
-                        metrics::GAUGE_GLUCOSE,
-                        "patient_id" => latest.patient_id.as_str().to_string(),
-                        "source_id" => latest.source_id.as_str().to_string(),
-                    )
-                    .set(latest.glucose.get());
-                }
-                match newest_log {
-                    Some((mgdl, ts, age_secs)) => info!(
-                        source = %name,
-                        source_id = %source_id,
-                        count,
-                        newest_mgdl = mgdl,
-                        newest_ts = %ts,
-                        newest_age_secs = age_secs,
-                        "cache updated",
-                    ),
-                    None => info!(
-                        source = %name,
-                        source_id = %source_id,
-                        count,
-                        "cache updated (empty batch)",
-                    ),
-                }
+                info!(count, "source fetched");
 
                 // Only advance last_successful_reading_at when the batch
                 // was non-empty — an empty Ok(vec![]) means the source
                 // responded but had no measurements to report.
                 if !batch.is_empty() {
-                    last_successful_reading_at = Some(chrono::Utc::now());
+                    last_successful_reading_at = Some(gluco_hub_core::Timestamp::now());
                     // Clear the failure flag so llu.connected recovers
                     // after transient errors.
                     last_poll_failed_at = None;
@@ -747,7 +732,7 @@ async fn poll_loop_single(
                     let event = api::build_reading_event(
                         value_mgdl,
                         latest.trend,
-                        latest.timestamp.timestamp_millis(),
+                        latest.timestamp.unix_millis(),
                         prev_glucose_mgdl,
                         "mgdl",
                         70.0,
@@ -775,13 +760,15 @@ async fn poll_loop_single(
         // Publish updated poll status. Errors are ignored — if all
         // receivers have been dropped the write channel is logically closed,
         // but that shouldn't happen in normal operation.
-        let _ = poll_status_tx.send(poll_status::PollStatus {
-            last_poll_attempt_at,
-            last_successful_reading_at,
-            last_poll_failed_at,
-            next_poll_in_secs,
-            poll_interval_secs,
-        });
+        if cache.is_some() {
+            let _ = poll_status_tx.send(poll_status::PollStatus {
+                last_poll_attempt_at,
+                last_successful_reading_at,
+                last_poll_failed_at,
+                next_poll_in_secs,
+                poll_interval_secs,
+            });
+        }
 
         if let Some(path) = heartbeat_path.as_deref()
             && let Err(e) = write_heartbeat(path)
@@ -820,8 +807,14 @@ async fn fan_out_to_sinks(
         let batch_owned: Vec<Reading> = batch.to_vec();
         async move {
             let name = router.name();
-            match tokio::time::timeout(timeout, router.push_filtered(source_id, &batch_owned)).await
-            {
+            let push = router.push_filtered(source_id, &batch_owned);
+            // A durable sink must observe the timeout before this task returns.
+            let result = if router.persists_timeouts() {
+                Ok(push.await)
+            } else {
+                tokio::time::timeout(timeout, push).await
+            };
+            match result {
                 Ok((outcome, Ok(()))) => {
                     if outcome.filtered > 0 {
                         ::metrics::counter!(
@@ -863,7 +856,6 @@ async fn fan_out_to_sinks(
                     warn!(
                         sink = name,
                         error_code = %code,
-                        error = %e,
                         "sink push failed",
                     );
                 }
@@ -923,11 +915,15 @@ async fn build_sinks(
         not(any(feature = "sink-nightscout", feature = "sink-mqtt")),
         allow(unused_mut)
     )]
-    let mut sink_list: Vec<Arc<dyn Sink>> = Vec::new();
+    // ponytail: one optional source per destination; no routing framework.
+    let mut sink_list: Vec<(Arc<dyn Sink>, Option<gluco_hub_core::SourceId>)> = Vec::new();
 
     #[cfg(feature = "sink-nightscout")]
     if let Some(ns) = cfg.sink.nightscout.as_ref() {
-        sink_list.push(build_nightscout_sink(ns).context("build Nightscout sink")?);
+        sink_list.push((
+            build_nightscout_sink(ns).context("build Nightscout sink")?,
+            None,
+        ));
     }
 
     #[cfg(feature = "sink-mqtt")]
@@ -947,13 +943,15 @@ async fn build_sinks(
                 let sink = build_mqtt_sink(mqtt, Some(name), connected_flag)
                     .await
                     .context(format!("build MQTT sink for '{name}'"))?;
-                sink_list.push(sink);
+                let source = gluco_hub_core::SourceId::new(name.as_str())
+                    .context("build MQTT destination SourceId")?;
+                sink_list.push((sink, Some(source)));
             }
         } else {
             let sink = build_mqtt_sink(mqtt, None, Some(Arc::clone(&mqtt_connected)))
                 .await
                 .context("build MQTT sink")?;
-            sink_list.push(sink);
+            sink_list.push((sink, None));
         }
     }
 
@@ -964,18 +962,31 @@ async fn build_sinks(
             sink_cnt = sink_list.len(),
             "dlq: enabled — wrapping sinks with persistent DLQ",
         );
+        if sink_list
+            .iter()
+            .any(|(sink, source)| sink.name() == "mqtt" && source.is_some())
+            && cfg.state.dir.join("dlq/mqtt.jsonl").exists()
+        {
+            warn!("dlq: legacy MQTT queue left untouched because its destination is unknown");
+        }
         sink_list
             .into_iter()
-            .map(|inner| {
+            .map(|(inner, source)| {
                 let dlq = dlq::DlqSink::open_with_shared_depth(
                     inner,
                     &cfg.state.dir,
                     cfg.dlq.max_entries,
                     Some(Arc::clone(&dlq_depth)),
+                    source.as_ref(),
                 )
-                .with_context(|| format!("open DLQ at {}", cfg.state.dir.display()))?;
+                .with_context(|| format!("open DLQ at {}", cfg.state.dir.display()))?
+                .with_delivery_timeout(sink_push_timeout(Duration::from_secs(
+                    cfg.poller.interval_secs,
+                )));
                 Ok::<Arc<sink_router::SinkRouter>, anyhow::Error>(Arc::new(
-                    sink_router::SinkRouter::new(Arc::new(dlq)),
+                    sink_router::SinkRouter::new(Arc::new(dlq))
+                        .with_source(source)
+                        .with_persisted_timeouts(),
                 ))
             })
             .collect::<Result<_>>()?
@@ -983,7 +994,7 @@ async fn build_sinks(
         info!("dlq: disabled — sink failures will not be persisted");
         sink_list
             .into_iter()
-            .map(|s| Arc::new(sink_router::SinkRouter::new(s)))
+            .map(|(s, source)| Arc::new(sink_router::SinkRouter::new(s).with_source(source)))
             .collect()
     };
 
@@ -1089,7 +1100,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{CoreError, GlucoseMgDl, PatientId, Reading, SourceId, Trend};
     use std::sync::Mutex as StdMutex;
 
@@ -1124,7 +1135,7 @@ mod tests {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
             glucose: GlucoseMgDl::new(120.0).unwrap(),
             trend: Trend::Flat,
         }
@@ -1215,6 +1226,37 @@ mod tests {
         // The slow sink never finished its body before the timeout fired,
         // so its `calls` counter was not incremented.
         assert_eq!(*calls_slow.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn fan_out_persists_a_timed_out_batch_for_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = Arc::new(StdMutex::new(0));
+        let slow_sink = Arc::new(RecorderSink {
+            name: "test-sink",
+            calls: calls.clone(),
+            fail_with: None,
+            delay: Some(Duration::from_secs(5)),
+        });
+        let deadline = Duration::from_millis(20);
+        let queue = dlq::DlqSink::open(slow_sink, directory.path(), 50)
+            .unwrap()
+            .with_delivery_timeout(deadline);
+        let router = sink_router::SinkRouter::new(Arc::new(queue)).with_persisted_timeouts();
+        fan_out_to_sinks(&[Arc::new(router)], "llu", &[one_reading()], deadline).await;
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert!(directory.path().join("dlq/test-sink.jsonl").is_file());
+
+        let recovered = Arc::new(RecorderSink {
+            name: "test-sink",
+            calls: calls.clone(),
+            fail_with: None,
+            delay: None,
+        });
+        let reopened = dlq::DlqSink::open(recovered, directory.path(), 50).unwrap();
+        reopened.push(&[]).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!directory.path().join("dlq/test-sink.jsonl").exists());
     }
 
     #[test]
@@ -1336,7 +1378,7 @@ mod tests {
         let handle = tokio::spawn(poll_loop_single(
             "default".to_string(),
             source,
-            cache,
+            Some(cache),
             Vec::new(),
             // 10 ms interval => first tick fires almost immediately
             Duration::from_millis(10),

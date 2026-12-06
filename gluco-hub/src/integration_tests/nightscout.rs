@@ -47,7 +47,7 @@ async fn push_persists_reading_in_real_mongo() {
 
     // Use a recent timestamp so NS's optional retention window doesn't
     // discard the entry. 60 s ago avoids any clock-skew rejection.
-    let ts = chrono::Utc::now().timestamp() - 60;
+    let ts = gluco_hub_core::Timestamp::now().unix_seconds() - 60;
     sink.push(&[reading(ts, 138.0)]).await.expect("push");
 
     let body = fetch_entries_v1(&stack, &api_secret_sha1(), 5)
@@ -71,7 +71,7 @@ async fn duplicate_pushes_deduplicate_in_mongo() {
     let device_id = unique_id("itest-dedup");
     let sink = build_sink(&stack.ns_url(), &device_id);
 
-    let ts = chrono::Utc::now().timestamp() - 60;
+    let ts = gluco_hub_core::Timestamp::now().unix_seconds() - 60;
     let r = reading(ts, 142.0);
 
     sink.push(std::slice::from_ref(&r))
@@ -129,7 +129,7 @@ async fn pushing_a_batch_of_three_persists_each_distinct_entry() {
     let device_id = unique_id("itest-batch");
     let sink = build_sink(&stack.ns_url(), &device_id);
 
-    let now = chrono::Utc::now().timestamp();
+    let now = gluco_hub_core::Timestamp::now().unix_seconds();
     let batch: Vec<_> = (0..3)
         .map(|i| reading(now - 60 - (i as i64) * 30, 100.0 + i as f64 * 5.0))
         .collect();

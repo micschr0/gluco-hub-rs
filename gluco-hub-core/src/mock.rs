@@ -7,8 +7,8 @@
 
 use std::sync::{Arc, RwLock};
 
+use crate::Timestamp;
 use async_trait::async_trait;
-use chrono::Utc;
 
 use crate::error::CoreError;
 use crate::model::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
@@ -71,7 +71,7 @@ impl Source for MockSource {
         Ok(vec![Reading {
             patient_id: self.patient.clone(),
             source_id: self.id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             glucose: snapshot.glucose,
             trend: snapshot.trend,
         }])

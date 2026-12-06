@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use gluco_hub_core::Timestamp;
 use serde::Serialize;
 
 use super::AppState;
@@ -27,7 +27,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         return no_store((StatusCode::SERVICE_UNAVAILABLE, body)).into_response();
     }
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let resp = StatusResponse {
         v: 1,
         ts: now,
@@ -78,7 +78,7 @@ fn no_store<R: IntoResponse>(inner: R) -> impl IntoResponse {
 #[derive(Serialize)]
 struct StatusResponse {
     v: u8,
-    ts: DateTime<Utc>,
+    ts: Timestamp,
     data: StatusData,
 }
 
@@ -95,9 +95,9 @@ struct StatusData {
 struct LluStatus {
     connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    last_poll_attempt_at: Option<DateTime<Utc>>,
+    last_poll_attempt_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    last_successful_reading_at: Option<DateTime<Utc>>,
+    last_successful_reading_at: Option<Timestamp>,
 }
 
 #[derive(Serialize)]
@@ -127,6 +127,7 @@ mod tests {
         let handle = crate::metrics::init_recorder().expect("recorder");
         let (clock_tx, _clock_rx) = tokio::sync::broadcast::channel(16);
         AppState {
+            shutdown: None,
             cache: gluco_hub_core::ReadingCache::new(),
             metrics_handle: handle,
             bearer_token: None,
@@ -161,7 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_200_after_first_reading() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = make_state(PollStatus {
             last_poll_attempt_at: Some(now),
             last_successful_reading_at: Some(now),

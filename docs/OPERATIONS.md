@@ -27,10 +27,42 @@ for use without a compiled binary.
 | Path              | Method | Auth            | Response                                     |
 | ----------------- | ------ | --------------- | -------------------------------------------- |
 | `/healthz`        | GET    | public          | `{"status":"ok","version":"…"}`              |
-| `/metrics`        | GET    | public          | Prometheus text exposition (v0.0.4) — includes a `patient_id` label on `cgm_glucose_mgdl`; protect at the network or proxy layer when exposing externally |
+| `/metrics`        | GET    | optional Bearer | Operational Prometheus metrics (v0.0.4) |
 | `/glucose/latest` | GET    | optional Bearer | latest cached reading or `503` + `API001`    |
 
-Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires Bearer auth on `/glucose/*`; `/healthz` and `/metrics` remain public.
+Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires Bearer auth on `/metrics`, `/glucose/*`, and the Clock View data routes. `/healthz` remains public.
+
+With multiple configured sources, the lexicographically first source name
+supplies the HTTP reading, Clock View and poll status. Outputs to sinks still
+follow their configured routing. Each poller updates `<state.dir>/.alive.<source>`.
+
+### Clock View behind an authenticated reverse proxy
+
+The Clock uses same-origin HTTP requests and an EventSource stream. Browsers do
+not let EventSource set a custom Bearer header. Keep the upstream Bearer token
+server-side: the reverse proxy must authenticate the browser first, then replace
+the upstream `Authorization` header on each proxied request. Bind gluco-hub to
+loopback or a private network that only the proxy can reach.
+
+For example, on a dedicated HTTPS nginx virtual host:
+
+```nginx
+location / {
+    auth_basic "Glucose monitor";
+    auth_basic_user_file /etc/nginx/secrets/gluco-users;
+    include /etc/nginx/secrets/gluco-bearer.conf;
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+}
+```
+
+In the protected include, configure `proxy_set_header Authorization "Bearer …";`
+with the same secret used by gluco-hub. Keep that file out of Git and logs.
+Visit `/clock` and authenticate at the proxy. The page, its data requests,
+and its stream must remain on the same origin. Do not put a token in the URL or
+client configuration. For deployments already using an authenticated ingress,
+configure the same upstream-header injection after the ingress authentication.
 
 ---
 
@@ -62,7 +94,6 @@ Exported on `/metrics`:
 | `cgm_sink_push_success_total`    | counter    | `sink`                      |
 | `cgm_sink_push_errors_total`     | counter    | `sink`, `error_code`        |
 | `cgm_sink_post_retry_total`      | counter    | `sink`, `attempt`           |
-| `cgm_glucose_mgdl`               | gauge      | `patient_id`, `source_id`   |
 | `gluco_hub_build_info`          | gauge (=1) | `version`, `git_sha`, `features` |
 
 Stable error-code prefixes (`CORE0xx`, `CFG0xx`, `API0xx`, `LLU0xx`, `NS0xx`, `AUTH0xx`, `MQTT0xx`) appear as metric labels and in JSON log fields so dashboards can use grep-clean rules across versions.
@@ -122,7 +153,7 @@ graph TB
         S1["Stage 1 · chef\nrust:1.87.0-bookworm\ncmake · cargo-chef"]
         S2["Stage 2 · planner\nmanifests + stubs\n→ recipe.json"]
         S3["Stage 3 · build\ncargo chef cook (deps)\n→ cargo build --release"]
-        S4["Stage 4 · runtime\ndistroless/cc-debian12:nonroot\nuid 65532 · no shell"]
+        S4["Stage 4 · runtime\ndistroless/cc-debian13:nonroot\nuid 65532 · no shell"]
         S1 --> S2 --> S3 --> S4
     end
 ```
@@ -136,6 +167,12 @@ Docker caches the dep-cook layer until `Cargo.lock` or `Cargo.toml` changes. Sou
 Failed sink pushes are persisted to `<state_dir>/dlq/<sink>.jsonl` (one
 JSON-encoded `Reading` per line). On the next successful push the file
 is deleted and the readings drained to the sink.
+
+MQTT QoS 1 waits for the matching `PUBACK`; QoS 2 waits for `PUBCOMP`.
+QoS 0 has no broker acknowledgement and completes after the client sends the
+packet. A disconnected or rejected delivery leaves readings eligible for
+retry. Delivery can repeat when the broker accepted a reading but its
+acknowledgement never reached the service.
 
 Inspect: `wc -l ./state/dlq/*.jsonl` (counts pending readings per sink).
 Metrics: `cgm_dlq_size{sink=...}` (current size), `cgm_dlq_enqueued_total`
@@ -216,15 +253,21 @@ cargo deny check
 
 Workflows live in [`.github/workflows/`](../.github/workflows/): `ci.yml`, `deny.yml`, `release.yml`, `renovate.yml`. Validate any change with `actionlint .github/workflows/*.yml` before pushing.
 
-- **`ci.yml`** — `fmt` / `clippy` / `test` / release `build` on every push and PR. Wires `GLUCO_HUB_GIT_SHA=${{ github.sha }}` into the release build. Concurrency group cancels superseded PR runs; cache saves only on `main`.
-- **`deny.yml`** — `cargo deny --all-features` on every push, PR, and weekly cron. Renovate is also configured — see [`renovate.json`](../renovate.json) — with grouped tokio / serde / axum+tower / tracing PRs, weekly `lockFileMaintenance`, and automerge gated on green CI.
+- **`ci.yml`** — `fmt` / `clippy` / `test` / release `build` on main pushes and every PR. PRs also build the complete runtime container without publishing. Container-backed integration tests run for PRs targeting `staging` or `main`; stacked feature PRs retain the lighter checks. Cache saves only on `main`.
+- **`deny.yml`** — `cargo deny --all-features` on main pushes, PRs targeting `staging` or `main`, and the daily advisory cron. The dependency policy in `deny.toml` applies unchanged.
+- **`renovate.json`** — future dependency PRs target `staging`, including lock-file maintenance, with Renovate automerge disabled. Dependency PRs go through the existing QA/review merge gate; green CI alone does not authorize a merge. Before merging, require successful `cargo deny check`, `container build (no push)` and `integration-tests (container-backed)` results alongside the existing checks, on the current PR head. A skipped integration job is not staging validation.
+
+The container integration job temporarily uses `ubuntu-22.04`. The unchanged MongoDB 8.0.34 fixture refuses startup on the 7.0 kernels currently supplied by both Ubuntu 24.04 and 26.04 runners ([MongoDB kernel incompatibility](https://jira.mongodb.org/browse/SERVER-121912)); the 22.04 runner supplies kernel 6.8. Keep the fixture digest and failure gates intact. Move this job to a newer runner once the pinned MongoDB image supports its actual kernel, verified by the full container suite. Complete that migration before [GitHub removes the 22.04 runner on April 17, 2027](https://github.com/actions/runner-images/issues/14254); runner OS labels do not freeze kernel updates.
+
+Repository branch settings and the merge gate remain unchanged. Existing PRs are not retargeted by this change; maintainers decide their disposition individually. Promotion from `staging` to `main` remains a human decision, and only existing main/tag triggers publish images. Renovate reads repository configuration from the default branch: the routing policy becomes active when this configuration reaches that branch through the normal human promotion, without a separate bot run or bulk PR edit here.
 
 ```mermaid
 graph LR
-    Push[git push / PR] --> CI[ci.yml\nfmt · clippy · test · build]
-    Push --> Deny[deny.yml\ncargo deny check]
-    Cron[weekly cron] --> Deny
-    Renovate[Renovate bot] --> Push
-    CI -->|green| Automerge[automerge\nRenovate PRs]
-    Deny -->|green| Automerge
+    Renovate[Renovate bot] --> PR[Dependency PR to staging]
+    PR --> CI[ci.yml including containers]
+    PR --> Deny[deny.yml]
+    CI --> Gate[QA / review / merge gate]
+    Deny --> Gate
+    Gate --> Staging[staging]
+    Staging --> Human[Human promotion to main]
 ```

@@ -13,7 +13,7 @@ publish = false
 
 [features]
 default = ["source-llu", "sink-nightscout"]
-source-llu = ["dep:sha2"]
+source-llu = ["dep:sha2", "jiff/tzdb-bundle-always"]
 sink-nightscout = ["dep:sha1"]
 # V2: real MQTT v5 sink backed by rumqttc + rustls. Pulls in the
 # rumqttc client, the bytes crate (LastWill payload), and tokio-util
@@ -27,15 +27,14 @@ mock-source = ["gluco-hub-core/mock-source"]
 # flag so they don't slow down every `cargo test`. CI runs them on
 # PRs against `main` only; local `task test-all` ignores them.
 # Requires Docker on the test host.
-integration-tests = ["sink-mqtt", "sink-nightscout", "mock-source"]
+integration-tests = ["sink-mqtt", "sink-nightscout", "mock-source", "dep:testcontainers", "dep:uuid"]
 
 [dependencies]
 gluco-hub-core = { path = "../gluco-hub-core" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 
 thiserror = { workspace = true }
 anyhow = { workspace = true }
@@ -72,17 +71,13 @@ tokio-util = { workspace = true, optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
+# Only compile the Docker test harness with `integration-tests`.
+testcontainers = { version = "0.28", features = ["docker-compose"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
 [dev-dependencies]
 wiremock = { workspace = true }
 http-body-util = "0.1"
-
-# Container-backed integration tests (gated by `integration-tests`
-# feature flag — see [features]). testcontainers spins up real
-# Mosquitto / Nightscout / MongoDB instances; the wiremock-based
-# E2E tests in src/e2e_tests.rs stay as the fast path.
-testcontainers = { version = "0.28", features = ["docker-compose"] }
-testcontainers-modules = { version = "0.15", features = ["mongo"] }
-uuid = { version = "1", features = ["v4"] }
 
 # `cargo release` rewrites the workspace CHANGELOG.md from this crate
 # (the binary). The library crate inherits no replacements, so the
