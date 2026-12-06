@@ -373,6 +373,7 @@ jobs:
             playwright.download.prss.microsoft.com:443
             cdn.download.prss.microsoft.com:443
             azure.archive.ubuntu.com:80
+            us-west-2.ec2.archive.ubuntu.com:80
             archive.ubuntu.com:80
             security.ubuntu.com:80
             packages.microsoft.com:443
