@@ -64,7 +64,7 @@ pub fn glucose_payload<'a>(reading: &'a Reading, include_patient: bool) -> Gluco
     let mmol = (mgdl / 18.015_59 * 10.0).round() / 10.0;
     GlucosePayload {
         v: 1,
-        ts: reading.timestamp.timestamp_millis(),
+        ts: reading.timestamp.unix_millis(),
         mgdl,
         mmol,
         trend: trend_to_str(reading.trend),
@@ -128,14 +128,14 @@ pub(crate) fn trend_to_str(t: gluco_hub_core::Trend) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
 
     fn one_reading(mgdl: f64, trend: Trend) -> Reading {
         Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("llu").unwrap(),
-            timestamp: Utc.timestamp_millis_opt(1_750_000_000_000).unwrap(),
+            timestamp: Timestamp::from_unix_millis(1_750_000_000_000).unwrap(),
             glucose: GlucoseMgDl::new(mgdl).unwrap(),
             trend,
         }

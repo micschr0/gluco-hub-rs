@@ -98,17 +98,18 @@ flowchart TB
 
     Req --> Public
     Public -->|"/healthz"| H["200 health.rs"]
-    Public -->|"/metrics"| M["200 metrics.rs"]
+    Public -->|"/metrics"| Auth
     Public -->|"/glucose/*"| Auth
     Auth -->|"token ok or auth disabled"| Glucose
+    Auth -->|"token ok or auth disabled"| M["200 operational metrics"]
     Auth -->|"missing/wrong token"| AuthFail["401 AUTH001"]
     Glucose -->|"/latest"| G["200 reading or 503 API001"]
 ```
 
-`/glucose/*` and the Clock View data endpoints (`/clock/state`,
+`/metrics`, `/glucose/*`, and the Clock View data endpoints (`/clock/state`,
 `/clock/history`, `/clock/events`) run through
 `axum::middleware::from_fn_with_state` only when
-`GLUCO_HUB__HTTP__BEARER_TOKEN` is set. `/healthz`, `/metrics`, and the
+`GLUCO_HUB__HTTP__BEARER_TOKEN` is set. `/healthz` and the
 Clock View HTML shell (`/clock`, `/`) always stay public.
 
 ## Error-code namespaces

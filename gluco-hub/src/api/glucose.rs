@@ -38,7 +38,7 @@ pub async fn latest(State(state): State<AppState>) -> Response {
 struct ReadingDto {
     patient_id: String,
     source_id: String,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: gluco_hub_core::Timestamp,
     glucose_mgdl: f64,
     trend: gluco_hub_core::Trend,
 }
@@ -61,7 +61,7 @@ mod tests {
     use crate::api::router_with_state;
     use axum::body::Body;
     use axum::http::Request;
-    use chrono::{TimeZone, Utc};
+    use gluco_hub_core::Timestamp;
     use gluco_hub_core::{GlucoseMgDl, PatientId, ReadingCache, SourceId, Trend};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -72,6 +72,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(crate::poll_status::PollStatus::default());
         let (clock_tx, _clock_rx) = tokio::sync::broadcast::channel(16);
         let state = AppState {
+            shutdown: None,
             cache: ReadingCache::new(),
             metrics_handle: handle,
             bearer_token: None,
@@ -99,7 +100,7 @@ mod tests {
         cache.update(&[Reading {
             patient_id: PatientId::new("p1").unwrap(),
             source_id: SourceId::new("primary").unwrap(),
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            timestamp: Timestamp::from_unix_millis(1_700_000_000_400).unwrap(),
             glucose: GlucoseMgDl::new(123.0).unwrap(),
             trend: Trend::Flat,
         }]);
@@ -107,6 +108,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(crate::poll_status::PollStatus::default());
         let (clock_tx, _clock_rx) = tokio::sync::broadcast::channel(16);
         let app = router_with_state(AppState {
+            shutdown: None,
             cache: cache.clone(),
             metrics_handle: handle,
             bearer_token: None,
@@ -127,6 +129,7 @@ mod tests {
         assert_eq!(json["glucose_mgdl"], 123.0);
         assert_eq!(json["patient_id"], "p1");
         assert_eq!(json["source_id"], "primary");
+        assert_eq!(json["timestamp"], "2023-11-14T22:13:20.400Z");
         assert!(
             json.get("disclaimer").is_none(),
             "disclaimer field should have been removed: {json}"

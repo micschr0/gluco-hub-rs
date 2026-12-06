@@ -22,9 +22,12 @@
 //! `FactoryTimestamp` (sensor RTC) is also local and would need the same
 //! treatment; staying with `Timestamp` keeps the wire surface minimal.
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use gluco_hub_core::Timestamp;
 use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, SourceId, Trend};
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, TimeZone},
+};
 
 use super::error::LluError;
 use super::wire::GlucoseMeasurement;
@@ -49,26 +52,32 @@ pub fn trend_from_llu(value: Option<u8>) -> Trend {
     }
 }
 
-/// Parse an LLU timestamp string into a UTC `DateTime`. `source_tz` is
+/// Parse an LLU timestamp string into a UTC instant. `source_tz` is
 /// the patient's local IANA timezone (e.g. `Europe/Berlin`); the parsed
 /// naive value is interpreted as wall-clock-in-`source_tz` and converted
 /// to UTC. Ambiguous local times during a DST fall-back are resolved to
 /// the earlier instant; non-existent local times (DST spring-forward gap)
 /// are rejected as `BadTimestamp` — both cases are degenerate for a
 /// glucose stream and an explicit error is better than silent coercion.
-pub fn parse_llu_timestamp(raw: &str, source_tz: Tz) -> Result<DateTime<Utc>, LluError> {
-    let naive = NaiveDateTime::parse_from_str(raw, LLU_TIMESTAMP_FORMAT).map_err(|_| {
-        LluError::BadTimestamp {
-            raw: raw.to_string(),
-        }
-    })?;
-    let local = source_tz
-        .from_local_datetime(&naive)
-        .earliest()
-        .ok_or_else(|| LluError::BadTimestamp {
-            raw: raw.to_string(),
-        })?;
-    Ok(local.with_timezone(&Utc))
+pub fn parse_llu_timestamp(raw: &str, source_tz: &TimeZone) -> Result<Timestamp, LluError> {
+    let bad_timestamp = || LluError::BadTimestamp {
+        raw: raw.to_owned(),
+    };
+    let wall_time = DateTime::strptime(LLU_TIMESTAMP_FORMAT, raw).map_err(|_| bad_timestamp())?;
+    let resolved = source_tz.to_ambiguous_timestamp(wall_time);
+    if matches!(resolved.offset(), AmbiguousOffset::Gap { .. }) {
+        return Err(bad_timestamp());
+    }
+    let instant = resolved.earlier().map_err(|_| bad_timestamp())?;
+    if raw
+        .split_ascii_whitespace()
+        .nth(1)
+        .is_some_and(|time| time.ends_with(":60"))
+    {
+        return Timestamp::from_unix_parts(instant.as_second(), 1_000_000_000)
+            .ok_or_else(bad_timestamp);
+    }
+    Ok(Timestamp::from(instant))
 }
 
 /// Pick the measurement with the newest parseable timestamp from a
@@ -76,10 +85,10 @@ pub fn parse_llu_timestamp(raw: &str, source_tz: Tz) -> Result<DateTime<Utc>, Ll
 /// timestamp fails to parse. Centralised here so callers (the dryrun
 /// probe, future TUI views) don't reach into [`parse_llu_timestamp`]
 /// directly.
-pub fn newest_measurement(
-    graph_data: &[GlucoseMeasurement],
-    source_tz: Tz,
-) -> Option<(DateTime<Utc>, &GlucoseMeasurement)> {
+pub fn newest_measurement<'a>(
+    graph_data: &'a [GlucoseMeasurement],
+    source_tz: &TimeZone,
+) -> Option<(Timestamp, &'a GlucoseMeasurement)> {
     graph_data
         .iter()
         .filter_map(|m| {
@@ -100,7 +109,7 @@ pub fn reading_from_measurement(
     m: &GlucoseMeasurement,
     patient_id: &PatientId,
     source_id: &SourceId,
-    source_tz: Tz,
+    source_tz: &TimeZone,
 ) -> Option<Reading> {
     let raw_ts = match &m.timestamp {
         Some(ts) => ts.as_str(),
@@ -112,7 +121,10 @@ pub fn reading_from_measurement(
     let timestamp = match parse_llu_timestamp(raw_ts, source_tz) {
         Ok(t) => t,
         Err(e) => {
-            warn!(error = %e, "LLU glucose measurement bad timestamp, skipping");
+            warn!(
+                error_code = e.error_code(),
+                "LLU glucose measurement bad timestamp, skipping"
+            );
             return None;
         }
     };
@@ -171,34 +183,46 @@ mod tests {
 
     #[test]
     fn timestamp_parses_padded_and_unpadded_in_utc() {
-        let parsed = parse_llu_timestamp("03/26/2024 04:38:38 PM", Tz::UTC).unwrap();
+        let parsed = parse_llu_timestamp("03/26/2024 04:38:38 PM", &TimeZone::UTC).unwrap();
         assert_eq!(parsed.to_rfc3339(), "2024-03-26T16:38:38+00:00");
-        let parsed = parse_llu_timestamp("3/26/2024 4:38:38 PM", Tz::UTC).unwrap();
+        let parsed = parse_llu_timestamp("3/26/2024 4:38:38 PM", &TimeZone::UTC).unwrap();
         assert_eq!(parsed.to_rfc3339(), "2024-03-26T16:38:38+00:00");
     }
 
-    /// CEST is +02:00 in late March. A wall-clock of `4:38:38 PM` in
-    /// Berlin maps to `14:38:38Z` after conversion. Pinning the date to
-    /// 2024-03-26 (after the 2024 DST transition on 2024-03-31)... wait,
-    /// 03-26 is *before* spring-forward, so we're in CET (+01:00) →
-    /// `15:38:38Z`. Tests that — DST transitions are exactly the bug
-    /// chrono-tz exists to avoid getting wrong by hand.
     #[test]
     fn timestamp_converts_berlin_local_to_utc_during_cet() {
-        let parsed = parse_llu_timestamp("3/26/2024 4:38:38 PM", Tz::Europe__Berlin).unwrap();
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let parsed = parse_llu_timestamp("3/26/2024 4:38:38 PM", &berlin).unwrap();
         assert_eq!(parsed.to_rfc3339(), "2024-03-26T15:38:38+00:00");
     }
 
     #[test]
     fn timestamp_converts_berlin_local_to_utc_during_cest() {
         // 2024-04-01 is past the spring-forward; Berlin is CEST = +02:00.
-        let parsed = parse_llu_timestamp("4/1/2024 4:38:38 PM", Tz::Europe__Berlin).unwrap();
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let parsed = parse_llu_timestamp("4/1/2024 4:38:38 PM", &berlin).unwrap();
         assert_eq!(parsed.to_rfc3339(), "2024-04-01T14:38:38+00:00");
     }
 
     #[test]
+    fn bundled_berlin_rules_reject_gap_and_choose_earlier_fold() {
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let gap = parse_llu_timestamp("3/31/2024 2:30:00 AM", &berlin).unwrap_err();
+        assert_eq!(gap.error_code(), "LLU007");
+        let fold = parse_llu_timestamp("10/27/2024 2:30:00 AM", &berlin).unwrap();
+        assert_eq!(fold.to_rfc3339(), "2024-10-27T00:30:00+00:00");
+    }
+
+    #[test]
+    fn timestamp_preserves_legacy_leap_second() {
+        let leap = parse_llu_timestamp("12/31/2016 11:59:60 PM", &TimeZone::UTC).unwrap();
+        assert_eq!(leap.to_rfc3339(), "2016-12-31T23:59:60+00:00");
+        assert_eq!(leap.unix_millis(), 1_483_228_800_000);
+    }
+
+    #[test]
     fn timestamp_rejects_malformed() {
-        let err = parse_llu_timestamp("yesterday", Tz::UTC).unwrap_err();
+        let err = parse_llu_timestamp("yesterday", &TimeZone::UTC).unwrap_err();
         assert!(matches!(err, LluError::BadTimestamp { ref raw } if raw == "yesterday"));
         assert_eq!(err.error_code(), "LLU007");
     }
@@ -208,7 +232,8 @@ mod tests {
         let p = PatientId::new("p1").unwrap();
         let s = SourceId::new("llu").unwrap();
         let m = measurement("3/26/2024 4:38:38 PM", 142.0, Some(3));
-        let r = reading_from_measurement(&m, &p, &s, Tz::UTC).expect("should produce reading");
+        let r =
+            reading_from_measurement(&m, &p, &s, &TimeZone::UTC).expect("should produce reading");
         assert_eq!(r.glucose.get(), 142.0);
         assert_eq!(r.trend, Trend::Flat);
         assert_eq!(r.patient_id.as_str(), "p1");
@@ -221,7 +246,7 @@ mod tests {
         let p = PatientId::new("p1").unwrap();
         let s = SourceId::new("llu").unwrap();
         let m = measurement("3/26/2024 4:38:38 PM", 9000.0, Some(3));
-        let r = reading_from_measurement(&m, &p, &s, Tz::UTC);
+        let r = reading_from_measurement(&m, &p, &s, &TimeZone::UTC);
         assert!(r.is_none(), "out-of-range glucose should yield None");
     }
 
@@ -230,7 +255,7 @@ mod tests {
         let p = PatientId::new("p1").unwrap();
         let s = SourceId::new("llu").unwrap();
         let m = measurement("nope", 142.0, Some(3));
-        let r = reading_from_measurement(&m, &p, &s, Tz::UTC);
+        let r = reading_from_measurement(&m, &p, &s, &TimeZone::UTC);
         assert!(r.is_none(), "bad timestamp should yield None");
     }
 
@@ -239,7 +264,8 @@ mod tests {
         let p = PatientId::new("p1").unwrap();
         let s = SourceId::new("llu").unwrap();
         let m = measurement("3/26/2024 4:38:38 PM", 142.0, None);
-        let r = reading_from_measurement(&m, &p, &s, Tz::UTC).expect("should produce reading");
+        let r =
+            reading_from_measurement(&m, &p, &s, &TimeZone::UTC).expect("should produce reading");
         assert_eq!(r.trend, Trend::NotComputable);
     }
 }
