@@ -85,7 +85,8 @@ ARG GLUCO_HUB_GIT_SHA=unknown
 RUN GLUCO_HUB_GIT_SHA="${GLUCO_HUB_GIT_SHA}" \
     cargo auditable build --release --locked \
     --features "source-llu sink-nightscout sink-mqtt" \
-    --bin gluco-hub
+    --bin gluco-hub \
+    && mkdir -p /src/runtime/state
 
 # ── Stage 4: runtime ───────────────────────────────────────────────────────────
 # Distroless `cc` provides glibc + ca-certificates; no shell, no package manager.
@@ -105,6 +106,7 @@ LABEL org.opencontainers.image.title="gluco-hub" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 COPY --from=build /src/target/release/gluco-hub /usr/local/bin/gluco-hub
+COPY --from=build --chown=65532:65532 /src/runtime /app
 
 # `:nonroot` user is uid 65532; documented for orchestrators that
 # need to set fsGroup on mounted secrets / config volumes.
