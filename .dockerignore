@@ -6,6 +6,16 @@ docs/
 scripts/
 *.md
 config.toml
+**/.env
+**/.env.*
+**/.netrc
+**/.npmrc
+**/.cargo/credentials
+**/.cargo/credentials.toml
+**/*.key
+**/*.p12
+**/*.pem
+**/node_modules/
 *.log
 Taskfile.yml
 renovate.json
