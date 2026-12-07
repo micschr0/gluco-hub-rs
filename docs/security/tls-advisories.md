@@ -54,12 +54,11 @@ updates its direct dependency. Reassess if TLS configuration or CRL use changes.
 ## PEM and container-test maintenance debt
 
 - [RUSTSEC-2025-0134](https://rustsec.org/advisories/RUSTSEC-2025-0134.html):
-  rustls-pemfile 2.2.0 is both a direct optional MQTT dependency and a rumqttc
-  dependency. Our mTLS path parses **operator-supplied certificate and private
-  key PEM**, including SEC1, PKCS#1 and PKCS#8 keys. The old platform-CA-only
-  explanation was false. The parser delegates to maintained rustls-pki-types;
-  this is a temporary maintenance-risk exception, not an input-safety claim.
-  Issue #127 owns direct migration; transitive removal also needs rumqttc work.
+  Since #127, our mTLS path parses operator-supplied certificates and SEC1,
+  PKCS#1 and PKCS#8 keys directly with `rustls-pki-types`. `rustls-pemfile` 2.2.0
+  remains in the MQTT graph through rumqttc's `TlsConfiguration::Simple`; both
+  of our TLS paths use `TlsConfiguration::Rustls`. Remove the maintenance
+  exception when rumqttc drops the dependency.
 - [RUSTSEC-2026-0440](https://rustsec.org/advisories/RUSTSEC-2026-0440.html):
   astral-tokio-tar 0.6.4 comes from testcontainers 0.28.0. It implements
   container archive copying.
@@ -92,6 +91,7 @@ Run from the repository root; keep `--locked` so the assessed graph cannot drift
 cargo tree --locked --no-default-features -e normal -i rustls-webpki@0.103.16
 cargo tree --locked -e normal -i rustls-webpki@0.103.16
 cargo tree --locked --no-default-features --features sink-mqtt -e normal -i rustls-webpki@0.102.8
+cargo tree --locked --no-default-features --features sink-mqtt -e normal -i rustls-pemfile@2.2.0
 cargo tree --locked --all-features -i rustls-webpki@0.103.16
 cargo tree --locked --all-features -i astral-tokio-tar
 cargo tree --locked --all-features -i unsafe-libyaml
@@ -105,6 +105,10 @@ mTLS identity, and reject missing/malformed certificate input and a key file
 containing only a certificate. The fixture key is a public test identity, never
 a deployment credential. These tests exercise configuration and handshake/error
 paths; they are not exploit reproductions for the five upstream advisories.
+MQTT unit tests export the existing EC fixture as SEC1 with AWS-LC and use
+test-only `rcgen` and `yasna` to generate an RSA identity, extract its PKCS#1
+key, and check its certificate chain. They require no external certificate tool
+or Docker.
 
 ## Container runner compatibility
 

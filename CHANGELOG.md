@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Load MQTT client certificates and private keys with the maintained rustls PEM parser.
+
 ## [2026.1206.1] - 2026-12-06
 
 ### Fixed

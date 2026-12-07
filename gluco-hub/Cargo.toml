@@ -17,9 +17,9 @@ source-llu = ["dep:sha2", "jiff/tzdb-bundle-always"]
 sink-nightscout = ["dep:sha1"]
 # V2: real MQTT v5 sink backed by rumqttc + rustls. Pulls in the
 # rumqttc client, the bytes crate (LastWill payload), and tokio-util
-# (CancellationToken for graceful shutdown). Also pulls in rustls-pemfile
+# (CancellationToken for graceful shutdown). Also pulls in rustls-pki-types
 # and rustls-native-certs for mTLS client certificate support.
-sink-mqtt = ["dep:rumqttc", "dep:bytes", "dep:tokio-util", "dep:rustls-pemfile", "dep:rustls-native-certs"]
+sink-mqtt = ["dep:rumqttc", "dep:bytes", "dep:tokio-util", "dep:rustls-pki-types", "dep:rustls-native-certs"]
 # Enables the in-memory `MockSource` fixture so the HTTP API can be
 # exercised end-to-end before the LibreLink Up source lands.
 mock-source = ["gluco-hub-core/mock-source"]
@@ -68,7 +68,7 @@ base64 = { workspace = true }
 rumqttc = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-rustls-pemfile = { version = "2", optional = true }
+rustls-pki-types = { version = "1.16", default-features = false, features = ["std"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Only compile the Docker test harness with `integration-tests`.
@@ -78,6 +78,10 @@ uuid = { version = "1", features = ["v4"], optional = true }
 [dev-dependencies]
 wiremock = { workspace = true }
 http-body-util = "0.1"
+# MQTT mTLS test identities; reuse the existing AWS-LC provider and rcgen's ASN.1 reader.
+aws-lc-rs = { version = "1.19", default-features = false }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+yasna = "0.6"
 
 # `cargo release` rewrites the workspace CHANGELOG.md from this crate
 # (the binary). The library crate inherits no replacements, so the
