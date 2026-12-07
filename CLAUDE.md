@@ -8,7 +8,7 @@ Rust stable, edition 2024. Tokio + axum. reqwest with rustls (no OpenSSL). thise
 
 Always latest minor versions via Renovate. No exact pins outside `Cargo.lock`.
 
-MSRV 1.95 (`Cargo.toml` workspace `rust-version`, checked in CI via `cargo +1.95 check`); the local dev channel is pinned to 1.97 in `rust-toolchain.toml`. Both must move together. Optional `mock-source` feature replaces LLU with an in-memory fixture for offline tests.
+`rust-toolchain.toml` pins the local development toolchain. `workspace.package.rust-version` in `Cargo.toml` defines the minimum supported Rust version (MSRV). They may advance independently; the [CI `msrv` job](.github/workflows/ci.yml) runs `cargo check --all-features --locked` explicitly on the MSRV. Optional `mock-source` feature replaces LLU with an in-memory fixture for offline tests.
 
 ## Architecture
 
