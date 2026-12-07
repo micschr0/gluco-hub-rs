@@ -48,14 +48,14 @@ pub struct DlqSink {
     file_path: PathBuf,
     max_entries: usize,
     delivery_timeout: Option<std::time::Duration>,
-    /// In-memory mirror of the on-disk queue. Sorted by
-    /// `(patient_id, timestamp)`; held under a tokio mutex because
-    /// every operation crosses an `.await`.
-    state: Mutex<Vec<Reading>>,
+    /// In-memory queue, locked through delivery and the on-disk update.
+    state: Arc<Mutex<Vec<Reading>>>,
     /// Optional shared counter updated after every push so the HTTP
     /// status endpoint can report the current queue depth without
     /// reading metrics. `None` when wired without a status endpoint.
     shared_depth: Option<Arc<AtomicU64>>,
+    #[cfg(test)]
+    before_queue_update: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DlqSink {
@@ -124,8 +124,10 @@ impl DlqSink {
             file_path,
             max_entries,
             delivery_timeout: None,
-            state: Mutex::new(queue),
+            state: Arc::new(Mutex::new(queue)),
             shared_depth,
+            #[cfg(test)]
+            before_queue_update: std::sync::Mutex::new(None),
         })
     }
 
@@ -148,9 +150,9 @@ impl Sink for DlqSink {
     }
 
     async fn push(&self, batch: &[Reading]) -> Result<(), CoreError> {
-        let mut guard = self.state.lock().await;
+        let mut guard = Arc::clone(&self.state).lock_owned().await;
 
-        // Merge: queued + new batch, deduplicated by (patient_id, timestamp).
+        // Merge the queued and new readings, deduplicating by source, patient and timestamp.
         // Pre-merge size lets us emit the right enqueued/evicted counts
         // when the push fails.
         let pre_queue_len = guard.len();
@@ -169,92 +171,110 @@ impl Sink for DlqSink {
                 .increment(evicted as u64);
         }
 
-        // If the merged set is empty, there's nothing to push and
-        // nothing to write — fast path for the steady state where DLQ
-        // is empty and the SinkRouter filter happened to drop everything.
-        if final_set.is_empty() {
-            *guard = Vec::new();
-            // Best-effort cleanup of any stale file from a prior run.
-            let _ = std::fs::remove_file(&self.file_path);
-            return Ok(());
-        }
-
-        // Attempt the inner push. Release the mutex during the await
-        // is NOT what we want — we must keep ordering deterministic.
-        // The tokio Mutex held across `.await` is the documented pattern.
-        let push = self.inner.push(&final_set);
-        let push_result = if let Some(timeout) = self.delivery_timeout {
-            tokio::time::timeout(timeout, push)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CoreError::Sink {
-                        message: "[TIMEOUT] sink delivery timed out".into(),
-                    })
-                })
+        let push_result = if final_set.is_empty() {
+            Ok(())
         } else {
-            push.await
+            let push = self.inner.push(&final_set);
+            if let Some(timeout) = self.delivery_timeout {
+                tokio::time::timeout(timeout, push)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CoreError::Sink {
+                            message: "[TIMEOUT] sink delivery timed out".into(),
+                        })
+                    })
+            } else {
+                push.await
+            }
         };
 
-        match push_result {
-            Ok(()) => {
-                let drained = final_set.len();
-                debug!(
-                    sink = self.name,
-                    drained, "dlq: push succeeded, clearing queue"
-                );
+        let file_path = self.file_path.clone();
+        let name = self.name;
+        let shared_depth = self.shared_depth.clone();
+        #[cfg(test)]
+        let before_update = self.before_queue_update.lock().unwrap().take();
+
+        // The blocking task owns the lock until both disk and memory are updated,
+        // even if the caller stops awaiting the result.
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(before_update) = before_update {
+                before_update();
+            }
+
+            if final_set.is_empty() {
                 *guard = Vec::new();
-                // Best-effort delete — atomic-write would also work but
-                // delete keeps the dir tidy.
-                if let Err(e) = std::fs::remove_file(&self.file_path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    warn!(sink = self.name, error = %e, "dlq: failed to remove queue file after drain");
-                }
-                ::metrics::gauge!(metrics::GAUGE_DLQ_SIZE, "sink" => self.name).set(0.0);
-                if let Some(ref counter) = self.shared_depth {
-                    counter.fetch_sub(pre_queue_len as u64, Ordering::Relaxed);
-                }
-                ::metrics::counter!(metrics::COUNTER_DLQ_DRAINED, "sink" => self.name)
-                    .increment(drained as u64);
-                Ok(())
+                // Best-effort cleanup of any stale file from a prior run.
+                let _ = std::fs::remove_file(&file_path);
+                return Ok(());
             }
-            Err(e) => {
-                // Persist the merged set so a crash here loses nothing.
-                let final_set_len = final_set.len();
-                if let Err(io_err) = persist_queue(&self.file_path, &final_set) {
-                    warn!(
-                        sink = self.name,
-                        error = %io_err,
-                        "dlq: failed to persist queue after sink failure"
-                    );
-                }
-                let newly_enqueued = final_set_len.saturating_sub(pre_queue_len);
-                if newly_enqueued > 0 {
-                    ::metrics::counter!(metrics::COUNTER_DLQ_ENQUEUED, "sink" => self.name)
-                        .increment(newly_enqueued as u64);
-                }
-                ::metrics::gauge!(metrics::GAUGE_DLQ_SIZE, "sink" => self.name)
-                    .set(final_set_len as f64);
-                if let Some(ref counter) = self.shared_depth {
-                    let old = pre_queue_len as u64;
-                    let new = final_set_len as u64;
-                    if new >= old {
-                        counter.fetch_add(new - old, Ordering::Relaxed);
-                    } else {
-                        counter.fetch_sub(old - new, Ordering::Relaxed);
+
+            match push_result {
+                Ok(()) => {
+                    let drained = final_set.len();
+                    debug!(sink = name, drained, "dlq: push succeeded, clearing queue");
+                    *guard = Vec::new();
+                    if let Err(e) = std::fs::remove_file(&file_path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        warn!(sink = name, error = %e, "dlq: failed to remove queue file after drain");
                     }
+                    ::metrics::gauge!(metrics::GAUGE_DLQ_SIZE, "sink" => name).set(0.0);
+                    if let Some(ref counter) = shared_depth {
+                        counter.fetch_sub(pre_queue_len as u64, Ordering::Relaxed);
+                    }
+                    ::metrics::counter!(metrics::COUNTER_DLQ_DRAINED, "sink" => name)
+                        .increment(drained as u64);
+                    Ok(())
                 }
-                debug!(
-                    sink = self.name,
-                    queue_size = final_set_len,
-                    newly_enqueued,
-                    pre_cap_len,
-                    "dlq: sink failed, queue persisted"
-                );
-                *guard = final_set;
-                Err(e)
+                Err(e) => {
+                    let final_set_len = final_set.len();
+                    if let Err(io_err) = persist_queue(&file_path, &final_set) {
+                        warn!(
+                            sink = name,
+                            error = %io_err,
+                            "dlq: failed to persist queue after sink failure"
+                        );
+                    }
+                    let newly_enqueued = final_set_len.saturating_sub(pre_queue_len);
+                    if newly_enqueued > 0 {
+                        ::metrics::counter!(metrics::COUNTER_DLQ_ENQUEUED, "sink" => name)
+                            .increment(newly_enqueued as u64);
+                    }
+                    ::metrics::gauge!(metrics::GAUGE_DLQ_SIZE, "sink" => name)
+                        .set(final_set_len as f64);
+                    if let Some(ref counter) = shared_depth {
+                        let old = pre_queue_len as u64;
+                        let new = final_set_len as u64;
+                        if new >= old {
+                            counter.fetch_add(new - old, Ordering::Relaxed);
+                        } else {
+                            counter.fetch_sub(old - new, Ordering::Relaxed);
+                        }
+                    }
+                    debug!(
+                        sink = name,
+                        queue_size = final_set_len,
+                        newly_enqueued,
+                        pre_cap_len,
+                        "dlq: sink failed, queue persisted"
+                    );
+                    *guard = final_set;
+                    Err(e)
+                }
             }
-        }
+        })
+        .await
+        .map_err(|error| {
+            warn!(
+                sink = name,
+                cancelled = error.is_cancelled(),
+                "dlq: queue update task failed"
+            );
+            CoreError::Sink {
+                message: "DLQ queue update task failed".into(),
+            }
+        })?
     }
 }
 
@@ -404,6 +424,136 @@ mod tests {
                 .unwrap_or(Err(CoreError::Sink {
                     message: "test: unscripted call".into(),
                 }))
+        }
+    }
+
+    fn pause_next_queue_update(
+        dlq: &mut DlqSink,
+    ) -> (
+        tokio::sync::oneshot::Receiver<bool>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let runtime_thread = std::thread::current().id();
+        let (entered, storage_started) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *dlq.before_queue_update.get_mut().unwrap() = Some(Box::new(move || {
+            let off_runtime = std::thread::current().id() != runtime_thread;
+            entered.send(off_runtime).unwrap();
+            // A regression to inline I/O must fail the test without deadlocking it.
+            if off_runtime {
+                let _ = paused.recv();
+            }
+        }));
+        (storage_started, resume)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_persistence_leaves_the_runtime_free() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("ns", vec![]);
+        let mut dlq = DlqSink::open(inner, dir.path(), 50).unwrap();
+        let (storage_started, resume) = pause_next_queue_update(&mut dlq);
+
+        let push = tokio::spawn(async move { dlq.push(&[reading_at(100)]).await });
+        tokio::spawn(async move {
+            assert!(
+                storage_started.await.unwrap(),
+                "DLQ persistence ran on the only async worker"
+            );
+            assert!(!push.is_finished(), "persistence should still be paused");
+            resume.send(()).unwrap();
+            assert!(matches!(push.await.unwrap(), Err(CoreError::Sink { .. })));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn storage_task_panic_returns_sink_error() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("ns", vec![Ok(())]);
+        let mut dlq = DlqSink::open(inner, dir.path(), 50).unwrap();
+        *dlq.before_queue_update.get_mut().unwrap() =
+            Some(Box::new(|| panic!("test storage task panic")));
+
+        assert!(matches!(
+            dlq.push(&[reading_at(100)]).await,
+            Err(CoreError::Sink { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_updates_do_not_get_overtaken() {
+        let offline = || {
+            Err(CoreError::Sink {
+                message: "offline".into(),
+            })
+        };
+        for (older_result, older_depth, expected) in
+            [(offline(), 2, &[200, 300][..]), (Ok(()), 0, &[300][..])]
+        {
+            let dir = TempDir::new().unwrap();
+            let inner = ScriptedSink::new("ns", vec![offline(), older_result, offline()]);
+            let depth = Arc::new(AtomicU64::new(7)); // Entries from other queues.
+            let mut dlq = DlqSink::open_with_shared_depth(
+                inner.clone(),
+                dir.path(),
+                2,
+                Some(depth.clone()),
+                None,
+            )
+            .unwrap();
+            assert!(matches!(
+                dlq.push(&[reading_at(100)]).await,
+                Err(CoreError::Sink { .. })
+            ));
+
+            let (storage_started, resume) = pause_next_queue_update(&mut dlq);
+            let dlq = Arc::new(dlq);
+            let mut older = tokio::spawn({
+                let dlq = dlq.clone();
+                async move { dlq.push(&[reading_at(200)]).await }
+            });
+            tokio::select! {
+                started = storage_started => assert!(started.unwrap()),
+                result = &mut older => panic!("push completed before storage paused: {result:?}"),
+            }
+            older.abort();
+            assert!(older.await.unwrap_err().is_cancelled());
+
+            // Queue the completion observer before the newer push so it can inspect the older snapshot.
+            let mut older_done = Box::pin(dlq.current_size());
+            assert!(futures::poll!(&mut older_done).is_pending());
+            let newer_batch = [reading_at(300)];
+            let mut newer = dlq.push(&newer_batch);
+            assert!(futures::poll!(&mut newer).is_pending());
+            assert_eq!(
+                inner.pushes().len(),
+                2,
+                "newer delivery overtook paused storage"
+            );
+            resume.send(()).unwrap();
+            older_done.await;
+            let persisted_depth = DlqSink::open(ScriptedSink::new("ns", vec![]), dir.path(), 2)
+                .unwrap()
+                .current_size()
+                .await;
+            assert_eq!(persisted_depth, older_depth, "snapshot after cancellation");
+
+            assert!(
+                matches!(newer.await, Err(CoreError::Sink { message }) if message == "offline")
+            );
+            assert_eq!(depth.load(Ordering::Relaxed), 7 + expected.len() as u64);
+            drop(dlq);
+
+            let recovered = ScriptedSink::new("ns", vec![Ok(())]);
+            let reopened = DlqSink::open(recovered.clone(), dir.path(), 2).unwrap();
+            reopened.push(&[]).await.unwrap();
+            let replayed: Vec<_> = recovered.pushes()[0]
+                .iter()
+                .map(|r| r.timestamp.unix_seconds())
+                .collect();
+            assert_eq!(replayed, expected);
         }
     }
 

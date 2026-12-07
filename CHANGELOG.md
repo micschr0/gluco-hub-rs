@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep async tasks responsive while the dead-letter queue writes or removes its
+  snapshot, and finish started updates in order even if the caller stops waiting.
+
 ## [2026.1206.1] - 2026-12-06
 
 ### Fixed
