@@ -7,7 +7,7 @@ tasks:
       - task --list
 
   setup:
-    desc: One-time dev setup — install git hooks (fmt on commit, clippy on push)
+    desc: One-time dev setup — install git hooks (fmt on commit, task check on push)
     cmds:
       - cargo install cargo-auditable --version 0.7.7 --locked
       - git config core.hooksPath .githooks
@@ -28,6 +28,12 @@ tasks:
   test:
     desc: Run tests
     cmd: cargo test
+
+  test-production:
+    desc: Run production-feature and minimal-build tests without Docker
+    cmds:
+      - cargo test --locked --features "source-llu sink-nightscout sink-mqtt mock-source"
+      - cargo test --no-default-features --locked
 
   test-all:
     desc: Run tests with all features (includes integration-tests — needs Docker)
@@ -56,11 +62,23 @@ tasks:
     cmd: cargo deny check
 
   check:
-    desc: fmt + lint + test
+    desc: Check formatting, lint and production tests without changing files or running Docker
     cmds:
-      - task: fmt
+      - task: fmt-check
       - task: lint
+      - task: test-production
+
+  check:full:
+    desc: Full pre-PR gate including container tests and dependency audit (needs Docker and cargo-deny)
+    preconditions:
+      - sh: cargo deny --version >/dev/null 2>&1
+        msg: Install cargo-deny before running the full gate.
+      - sh: docker info >/dev/null 2>&1
+        msg: Start Docker before running the full gate.
+    cmds:
+      - task: check
       - task: test-all
+      - task: audit
 
   run:
     desc: Run with default config

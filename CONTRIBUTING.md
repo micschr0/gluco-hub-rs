@@ -16,13 +16,14 @@ cd gluco-hub-rs
 cargo build --all-features
 ```
 
-Optional: [go-task](https://taskfile.dev) — run `task` to list the shortcuts.
+Install [go-task](https://taskfile.dev) to use the tasks and Git hooks. Run `task` to list the shortcuts.
 
 Run `task setup` once to install the git hooks (`core.hooksPath` → `.githooks`):
 a **pre-commit** hook rejects unformatted Rust (`cargo fmt --all --check`) and a
-**pre-push** hook runs clippy with warnings-as-errors. They catch the same
-failures CI does, but on your machine before the push. Editors that honour
-`.editorconfig` / `.vscode/settings.json` also format Rust on save.
+**pre-push** hook runs `task check`. This Docker-free gate checks formatting without
+editing files, runs clippy with warnings-as-errors, and tests production features
+and the minimal build. Editors that honour `.editorconfig` / `.vscode/settings.json`
+also format Rust on save.
 
 ## Smoke-test before submitting
 
@@ -37,14 +38,13 @@ It starts the binary with a mock source, hits all three endpoints, verifies the 
 ## Pre-PR checklist
 
 ```bash
-cargo fmt --all                                     # format
+task check:full                                         # local gate, all-feature tests and dependency audit
 cargo clippy --all-targets --all-features -- -D warnings  # lint (must be clean)
-cargo test --all-features                           # tests (must pass)
-cargo deny check                                    # supply-chain gate
-bash scripts/smoke.sh                               # end-to-end binary test
+bash scripts/smoke.sh                                   # end-to-end binary test
 ```
 
-All five must pass; CI runs the same checks on every PR.
+All three must pass. `task check:full` requires `cargo-deny`. Its container tests
+(`task test-all`) require a working Docker daemon with writable storage.
 
 ## Commit style
 

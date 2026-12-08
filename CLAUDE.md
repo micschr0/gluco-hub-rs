@@ -23,13 +23,15 @@ Trait-based design — adding a source or sink means one new file and a Cargo fe
 
 ## Commands
 
-Use `task <name>` (Taskfile.yml) for the canonical workflow shortcuts (`task build-all`, `task lint`, `task test-all`, `task check`). Raw cargo commands:
+Use `task <name>` (Taskfile.yml) for the canonical workflow shortcuts:
 
-- One-time setup: `task setup` — installs `.githooks` (fmt on commit, clippy on push)
+- One-time setup: `task setup` — installs `.githooks` (fmt on commit, `task check` on push)
+- Local gate: `task check` — checks formatting without edits, lints, and runs production-feature and minimal-build tests without Docker
+- Full gate: `task check:full` — adds all-feature tests and the dependency audit; requires `cargo-deny`
+- Test all features: `task test-all` (`cargo test --all-features`). Both `task test-all` and `task check:full` need a working Docker daemon with writable storage.
 - Build: `cargo auditable build` / `--release` (Taskfile default; plain `cargo build` skips the SBOM)
 - Build with all sinks: `cargo build --features "source-llu sink-nightscout sink-mqtt"`
 - Test: `cargo test`
-- Test all features: `cargo test --all-features`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 - Format: `cargo fmt --all`
 - Run: `cargo run -- run`
@@ -102,12 +104,16 @@ Use `task <name>` (Taskfile.yml) for the canonical workflow shortcuts (`task bui
 - Small, focused changes. One concern per task.
 - Test error paths explicitly, not just happy paths.
 - Run `cargo clippy --all-targets -- -D warnings` before finishing any task.
+- Before pushing, `task check` and `task test-all` must pass. The hook runs `task check`; run `task test-all` separately.
+- On the agent host, the canonical super-board gate lives under
+  `/home/agent/.local/share/super-board/instances/<slug>/`. Its filesystem needs
+  roughly 1 MiB available and at least 32 free inodes. Check the instance path
+  with `df -B1 --output=target,avail,iavail` or `df -i` for inodes.
 - New `Source` or `Sink`: own module plus Cargo feature, register in binary wiring.
 - Verify external-API claims with the latest official docs — LibreLink Up and Nightscout v3 change without notice.
 
 ### Session Learnings (2026-06-07)
 
-- `cargo test --all-features` — required before pushing; default features miss #[cfg(feature="...")] errors
 - `git merge-tree --write-tree <a> <b>` — check mergeability without merging
 - `write({ path: "conflict://<N>", content })` — resolve merge conflicts by block; use custom content (not @both) for structural conflicts
 - Multi-source: serve() spawns per-source poll_loop_single tasks; no wrapper exists
