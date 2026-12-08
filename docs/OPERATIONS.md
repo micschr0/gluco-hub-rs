@@ -176,7 +176,14 @@ acknowledgement never reached the service.
 
 Inspect: `wc -l ./state/dlq/*.jsonl` (counts pending readings per sink).
 Metrics: `cgm_dlq_size{sink=...}` (current size), `cgm_dlq_enqueued_total`
-+ `cgm_dlq_drained_total` + `cgm_dlq_evicted_total` (counters).
++ `cgm_dlq_drained_total` + `cgm_dlq_evicted_total` +
+`cgm_dlq_poisoned_total` (counters).
+
+A fatal Nightscout rejection (`[NS002]`/`[NS003]`) is not re-queued.
+Readings that were already queued are parked into
+`<state_dir>/dlq/<sink>.poison.jsonl` after three consecutive fatal
+failures; the service never reads that file back, so inspect and delete
+it once the cause is fixed.
 
 Clear a stuck queue manually: stop the service, `rm
 ./state/dlq/<sink>.jsonl`, restart. The watermark in `SinkRouter` is

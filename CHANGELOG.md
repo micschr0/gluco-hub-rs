@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
+  pushes (`[NS002]`/`[NS003]`, e.g. HTTP 400/401) no longer enqueue the batch;
+  already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3
+  consecutive fatal failures (counted in `cgm_dlq_poisoned_total`), so fresh
+  readings keep flowing.
+- **DLQ: chunked, cancellation-safe drain** — large queues drain in chunks of
+  500 with the remainder re-persisted after every chunk, so the poll loop's
+  per-sink push timeout can no longer starve a big DLQ of all progress.
+
 ## [2026.1206.1] - 2026-12-06
 
 ### Fixed

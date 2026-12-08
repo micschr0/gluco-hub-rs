@@ -23,6 +23,7 @@ pub const COUNTER_SINK_REPLAYED: &str = "cgm_sink_replayed_total";
 pub const COUNTER_DLQ_ENQUEUED: &str = "cgm_dlq_enqueued_total";
 pub const COUNTER_DLQ_DRAINED: &str = "cgm_dlq_drained_total";
 pub const COUNTER_DLQ_EVICTED: &str = "cgm_dlq_evicted_total";
+pub const COUNTER_DLQ_POISONED: &str = "cgm_dlq_poisoned_total";
 pub const GAUGE_DLQ_SIZE: &str = "cgm_dlq_size";
 pub const GAUGE_BUILD_INFO: &str = "gluco_hub_build_info";
 
@@ -137,6 +138,12 @@ fn describe_all() {
         COUNTER_DLQ_EVICTED,
         "Number of readings dropped from a sink's DLQ because the \
         per-sink cap was exceeded; labelled by sink"
+    );
+    describe_counter!(
+        COUNTER_DLQ_POISONED,
+        "Number of queued readings parked into a sink's poison file \
+        after repeated fatal (non-retryable) push failures; labelled \
+        by sink"
     );
     describe_gauge!(
         GAUGE_DLQ_SIZE,

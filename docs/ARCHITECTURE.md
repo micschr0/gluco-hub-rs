@@ -310,10 +310,16 @@ On each `push(batch)`:
    every source sharing this DLQ.
 2. Enforce `max_entries` cap — overflow drops the oldest entries and
    bumps `cgm_dlq_evicted_total`.
-3. Try the inner sink. On success: clear the queue, delete the file,
-   bump `cgm_dlq_drained_total`. On failure: persist the merged set
-   atomically (`tempfile::NamedTempFile::persist`) and bump
-   `cgm_dlq_enqueued_total` by the number of newly-added readings.
+3. Try the inner sink in chunks of at most 500 readings, persisting the
+   remainder after every delivered chunk — a timeout or cancellation
+   keeps the progress of the chunks already delivered. On success: clear
+   the queue, delete the file, bump `cgm_dlq_drained_total`. On a
+   retryable failure: persist the merged set atomically
+   (`tempfile::NamedTempFile::persist`) and bump
+   `cgm_dlq_enqueued_total` by the number of newly-added readings. On a
+   fatal Nightscout rejection (`[NS002]`/`[NS003]`): do not enqueue the
+   batch; after three consecutive fatal failures park the queued entries
+   into `<sink>.poison.jsonl` (`cgm_dlq_poisoned_total`).
 
 On startup `DlqSink::open` reads any pre-existing JSONL file into the
 in-memory queue, so the first push after a restart replays whatever
