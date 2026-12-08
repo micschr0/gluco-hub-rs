@@ -13,6 +13,10 @@ tasks:
       - git config core.hooksPath .githooks
       - echo "✓ git hooks installed (core.hooksPath → .githooks)"
 
+  clean:
+    desc: Delete merged or remote-backed local branches and prune worktrees; reports dirty ones
+    cmd: bash scripts/clean-git.sh
+
   build:
     desc: Build (debug)
     cmd: cargo auditable build
