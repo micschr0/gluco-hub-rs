@@ -878,6 +878,27 @@ region = "{region}"{extra}
         assert!(matches!(err, ConfigError::Validate(_)));
     }
 
+    #[cfg(feature = "source-llu")]
+    #[test]
+    fn rejects_unknown_llu_timezone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[source.llu]
+email = "patient@example.com"
+password = "test_secret"
+region = "EU"
+timezone = "Europe/Not_A_Real_Zone"
+"#,
+        )
+        .unwrap();
+        let err = load(Some(&path)).expect_err("must reject an unknown IANA timezone");
+        assert!(matches!(err, ConfigError::Validate(_)));
+        assert!(err.to_string().contains("unknown_iana_timezone"), "{err}");
+    }
+
     #[test]
     fn rejects_invalid_email() {
         let dir = tempfile::tempdir().unwrap();
