@@ -7,7 +7,7 @@ tasks:
       - task --list
 
   setup:
-    desc: One-time dev setup — install git hooks (fmt on commit, clippy on push)
+    desc: One-time dev setup — install git hooks (fmt on commit, lint on push)
     cmds:
       - cargo install cargo-auditable --version 0.7.7 --locked
       - git config core.hooksPath .githooks
@@ -26,26 +26,35 @@ tasks:
     cmd: cargo auditable build --release
 
   build-all:
-    desc: Build with all features (llu + nightscout + mqtt)
+    desc: Build with all production integrations (llu + nightscout + mqtt)
     cmd: cargo auditable build --features "source-llu sink-nightscout sink-mqtt"
 
   test:
     desc: Run tests
     cmd: cargo test
 
+  test-production:
+    desc: Run production-feature and minimal-build tests without Docker
+    cmds:
+      - cargo test --locked --features "source-llu sink-nightscout sink-mqtt mock-source"
+      - cargo test --no-default-features --locked
+
   test-all:
     desc: Run tests with all features (includes integration-tests — needs Docker)
     # CI splits this into: production features (test job) + integration-tests
-    # (container-backed job, PR→main only) + check --all-features (compilation).
-    cmd: cargo test --all-features
+    # (container-backed job for PRs to main or staging) + check --all-features.
+    cmd: cargo test --all-features --locked -- --test-threads=1
 
   test-verbose:
     desc: Run tests with output
     cmd: cargo test --all-features -- --nocapture
 
   lint:
-    desc: Run clippy (warnings as errors)
-    cmd: cargo clippy --all-targets -- -D warnings
+    desc: Lint default, all-feature and minimal builds (warnings as errors; no Docker)
+    cmds:
+      - cargo clippy --all-targets --locked -- -D warnings
+      - cargo clippy --all-targets --all-features --locked -- -D warnings
+      - cargo clippy --all-targets --no-default-features --locked -- -D warnings
 
   fmt:
     desc: Format code
@@ -60,11 +69,23 @@ tasks:
     cmd: cargo deny check
 
   check:
-    desc: fmt + lint + test
+    desc: Check formatting, lint and run production and minimal tests without Docker
     cmds:
-      - task: fmt
+      - task: fmt-check
       - task: lint
+      - task: test-production
+
+  check:full:
+    desc: Full pre-PR gate including container tests and dependency audit (needs Docker and cargo-deny)
+    preconditions:
+      - sh: cargo deny --version >/dev/null 2>&1
+        msg: Install cargo-deny before running the full gate.
+      - sh: docker info >/dev/null 2>&1
+        msg: Start Docker before running the full gate.
+    cmds:
+      - task: check
       - task: test-all
+      - task: audit
 
   run:
     desc: Run with default config
