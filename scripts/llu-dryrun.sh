@@ -14,7 +14,7 @@
 #                     when LibreView rejects the binary's default
 #   LLU_PATIENT_ID  — pick a specific patient when multiple are linked
 #
-# Exit codes (matches src/main.rs::DRYRUN_EXIT_TABLE):
+# Exit codes (matches src/probe.rs::DRYRUN_EXIT_TABLE):
 #   0  ok
 #   1  unclassified failure
 #   2  config / env (missing var or bad region/email)

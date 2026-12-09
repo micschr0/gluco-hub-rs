@@ -39,13 +39,13 @@ Use `task <name>` (Taskfile.yml) for the canonical workflow shortcuts (`task bui
 
 ## Conventions
 
-**Errors**: `thiserror` in libraries with named fields and error codes. `anyhow` only in `main.rs`. Never `unwrap()` outside `#[cfg(test)]` — use `expect("reason")` or `?`.
+**Errors**: `thiserror` in libraries with named fields and error codes. `anyhow` only in the binary crate's wiring modules (e.g. `main.rs`, `wiring.rs`), never in `gluco-hub-core`. Never `unwrap()` outside `#[cfg(test)]` — use `expect("reason")` or `?`.
 
 **Types**: Newtypes for all IDs (`PatientId`, `SourceId`, `ApiToken`). Enums for fixed sets (`Region`, `Trend`, `AuthMode`). Never raw `String` for domain IDs, never magic strings for fixed sets.
 
 **Files & state**: Atomic writes via `tempfile`. Paths as `PathBuf`, not `String`. No check-then-act patterns (TOCTOU).
 
-**Logs**: `tracing` only — no `println!` outside `main`. JSON output in production with structured fields like `error_code`. Never log secrets, tokens, or PII.
+**Logs**: `tracing` only — no `println!` outside the process banner (`main.rs`) and the one-shot probes' stdout JSON (`probe.rs`). JSON output in production with structured fields like `error_code`. Never log secrets, tokens, or PII.
 
 **Secrets**: Wrap in `SecretString` from `secrecy` crate. Secrets are injected via `GLUCO_HUB__<SECTION>__<KEY>` env vars (e.g. `GLUCO_HUB__SOURCE__LLU__PASSWORD=secret`) or via `password_file`. Never embed secret values in TOML.
 
@@ -58,7 +58,7 @@ Use `task <name>` (Taskfile.yml) for the canonical workflow shortcuts (`task bui
 ## Files map
 
 - `gluco-hub-core/src/{model,source,sink,error,cache,mock}.rs` — domain layer
-- `gluco-hub/src/{main,config,metrics,dlq,sink_router,poll_status}.rs` — binary, routing, DLQ
+- `gluco-hub/src/{main,cli,app,wiring,poller,probe,config,metrics,dlq,sink_router,poll_status}.rs` — binary entry, CLI, serve path, wiring, poll/fan-out, probes, routing, DLQ
 - `gluco-hub/src/api/{mod,health,glucose,auth,metrics,status,clock}.rs` — axum routes
 - `gluco-hub/src/sources/llu/` — LibreLink Up source impl
 - `gluco-hub/src/sinks/{nightscout,mqtt}/` — Nightscout and MQTT sink impls

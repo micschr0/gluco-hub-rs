@@ -141,7 +141,7 @@ pub struct SourceConfig {
     /// Named multi-source blocks: each key becomes the source name
     /// (used in MQTT topic prefixes, client IDs, log context).
     /// When `[source.llu]` is present, `sources` is ignored — the legacy
-    /// block wins at wiring time (`build_default_source` in main.rs logs a
+    /// block wins at wiring time (`build_default_source` in wiring.rs logs a
     /// warning when both are configured together).
     #[serde(default)]
     #[validate(nested)]
@@ -158,7 +158,7 @@ pub struct SinkConfig {
     pub nightscout: Option<NightscoutSinkConfig>,
 
     /// V2 MQTT sink. Parsed unconditionally; honoured only when the
-    /// `sink-mqtt` feature is enabled (see `build_sinks` in `main.rs`).
+    /// `sink-mqtt` feature is enabled (see `build_sinks` in `wiring.rs`).
     #[serde(default)]
     #[validate(nested)]
     pub mqtt: Option<MqttSinkConfig>,
@@ -584,7 +584,7 @@ pub enum ConfigError {
     Validate(#[from] validator::ValidationErrors),
 
     // Display intentionally omits the io::Error — `{:#}` chain-walking
-    // (in main.rs and `anyhow::Error::source()`) appends it exactly once.
+    // (in `cli.rs` and `anyhow::Error::source()`) appends it exactly once.
     #[error("[CFG003] failed to read secret file {}", path.display())]
     SecretFileRead {
         path: PathBuf,

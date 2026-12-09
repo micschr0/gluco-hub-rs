@@ -2,6 +2,14 @@
 
 //! Exercise configuration, destination construction, pollers and real sink output.
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Duration;
+
+use gluco_hub_core::{Reading, ReadingCache, Source};
+
+use crate::poller::poll_loop_single;
+use crate::wiring::build_sinks;
 use futures::{SinkExt, StreamExt};
 use gluco_hub_core::Timestamp;
 use gluco_hub_core::{CoreError, GlucoseMgDl, PatientId, SourceId, Trend};

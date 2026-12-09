@@ -15,7 +15,7 @@
 #                         it never appears in shell history. Wins over
 #                         NS_API_SECRET if both are set.
 #
-# Exit codes (matches src/main.rs::NSDRYRUN_EXIT_TABLE):
+# Exit codes (matches src/probe.rs::NSDRYRUN_EXIT_TABLE):
 #   0  ok
 #   1  unclassified failure
 #   2  config / env / invalid base URL

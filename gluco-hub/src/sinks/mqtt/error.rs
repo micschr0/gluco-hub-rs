@@ -2,7 +2,7 @@
 
 //! MQTT-sink error types with stable `[MQTTxxx]` prefixes.
 //!
-//! The fan-out wrapper in `main.rs` extracts the prefix into the
+//! The fan-out wrapper in `poller.rs` extracts the prefix into the
 //! `error_code` label of `cgm_sink_push_errors_total`, so these codes
 //! are part of the project's observable contract.
 

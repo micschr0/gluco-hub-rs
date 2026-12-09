@@ -101,7 +101,7 @@ pub mod webhook;
 ### 5. Wire it into the binary
 
 ```rust
-// gluco-hub/src/main.rs — inside build_sinks()
+// gluco-hub/src/wiring.rs — inside build_sinks()
 #[cfg(feature = "sink-webhook")]
 if let Some(cfg) = cfg.sink.webhook.as_ref() {
     sinks.push(Arc::new(WebhookSink::new(cfg.url.clone())));
@@ -156,7 +156,7 @@ pub mod file;
 
 ### 3. Wire it into the binary
 
-Add a branch for your variant to the source-selection code in `main.rs`, which picks one source per run based on `[source.*]` config.
+Add a branch for your variant to the source-selection code in `wiring.rs`, which picks one source per run based on `[source.*]` config.
 
 ## NS-Socket source (V6) — verified Nightscout Socket.IO contract
 

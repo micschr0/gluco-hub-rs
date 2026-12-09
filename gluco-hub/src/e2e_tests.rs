@@ -257,7 +257,7 @@ async fn full_pipeline_survives_nightscout_502_and_keeps_cache_fresh() {
     assert_eq!(cache.latest().unwrap().glucose.get(), 142.0);
 
     let router = std::sync::Arc::new(crate::sink_router::SinkRouter::new(sink));
-    crate::fan_out_to_sinks(&[router], "llu", &batch, Duration::from_secs(2)).await;
+    crate::poller::fan_out_to_sinks(&[router], "llu", &batch, Duration::from_secs(2)).await;
 
     // Cache state must be unchanged after the failed sink push — the
     // poll loop does NOT roll back on sink errors.
@@ -389,7 +389,7 @@ mod dlq_e2e {
             reading_at(1_700_000_100, 110.0),
             reading_at(1_700_000_200, 112.0),
         ];
-        crate::fan_out_to_sinks(
+        crate::poller::fan_out_to_sinks(
             std::slice::from_ref(&router),
             "llu",
             &batch1,
@@ -419,7 +419,7 @@ mod dlq_e2e {
             .await;
 
         let batch2 = vec![reading_at(1_700_000_300, 115.0)];
-        crate::fan_out_to_sinks(
+        crate::poller::fan_out_to_sinks(
             std::slice::from_ref(&router),
             "llu",
             &batch2,
@@ -498,7 +498,7 @@ mod dlq_e2e {
                 reading_at(1_700_000_200, 112.0),
                 reading_at(1_700_000_300, 115.0),
             ];
-            crate::fan_out_to_sinks(
+            crate::poller::fan_out_to_sinks(
                 std::slice::from_ref(&router),
                 "llu",
                 &batch,
@@ -534,7 +534,7 @@ mod dlq_e2e {
         let replay_batch = vec![
             reading_at(1_700_000_400, 117.0), // NEW timestamp — not on disk
         ];
-        crate::fan_out_to_sinks(
+        crate::poller::fan_out_to_sinks(
             std::slice::from_ref(&router2),
             "llu",
             &replay_batch,
@@ -614,7 +614,7 @@ mod dlq_e2e {
             reading_at(1_700_000_400, 113.0),
             reading_at(1_700_000_500, 114.0),
         ];
-        crate::fan_out_to_sinks(
+        crate::poller::fan_out_to_sinks(
             std::slice::from_ref(&router),
             "llu",
             &batch,

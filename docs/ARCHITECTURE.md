@@ -120,7 +120,7 @@ under `error_code` and in metric labels under
 `cgm_source_fetch_errors_total{error_code}` and
 `cgm_sink_push_errors_total{error_code}`. The `scripts/*-dryrun.sh`
 exit-code contracts are also keyed off these prefixes via
-`classify_by_prefix` in `main.rs`.
+`classify_by_prefix` in `probe.rs`.
 
 | Prefix | Source                                | Meaning |
 | ------ | ------------------------------------- | ------- |
@@ -132,7 +132,7 @@ exit-code contracts are also keyed off these prefixes via
 | CFG002  | `gluco-hub/src/config.rs`           | config validation failed (validator) |
 | CFG003  | `gluco-hub/src/config.rs`           | failed to read secret file (`password_file`) |
 | CFG004  | `gluco-hub/src/config.rs`           | secret file is empty |
-| CFG005  | `gluco-hub/src/main.rs`             | dryrun called without required `[…]` config block |
+| CFG005  | `gluco-hub/src/probe.rs`            | dryrun called without required `[…]` config block |
 | CFG006  | `gluco-hub/src/config.rs`           | TOML references a Source/Sink whose Cargo feature is not compiled in |
 | CFG007  | `gluco-hub/src/config.rs`           | a referenced secret env var resolved to an empty string |
 | API001  | `gluco-hub/src/api/glucose.rs`      | `/glucose/latest` cache empty (503) |
@@ -170,7 +170,7 @@ exit-code contracts are also keyed off these prefixes via
 | `mock-source`     | `gluco-hub`, `gluco-hub-core` | In-memory canned source for offline tests; opt-in only. |
 
 `build_default_source(&Config)` and `build_sinks(&Config)` in
-`main.rs` apply the feature gates at runtime. `verify_features(&Config)`
+`wiring.rs` apply the feature gates at runtime. `verify_features(&Config)`
 runs at startup (and on `check-config`) and rejects with `[CFG006]` if
 the TOML references a Source/Sink whose feature is not compiled in —
 a clear startup error beats silent data loss.
@@ -395,8 +395,12 @@ gluco-hub-core/src/
 └── mock.rs                 MockSource (feature `mock-source`)
 
 gluco-hub/src/
-├── main.rs                 CLI (run / check-config / dryrun / ns-dryrun),
-│                           poll loop + fan-out, source/sink builders
+├── main.rs                 process entry: disclaimer banner, tracing, cli::run
+├── cli.rs                  Cli/Command grammar + subcommand dispatch
+├── app.rs                  serve path: wiring, poll tasks, HTTP, shutdown
+├── wiring.rs               source selection, LLU credentials, sink stack
+├── poller.rs               poll loop, per-sink fan-out, heartbeat
+├── probe.rs                dryrun / ns-dryrun probes + exit-code tables
 ├── config.rs               Config + validators + resolve_secret_file
 ├── metrics.rs              Prometheus recorder + counter/gauge names
 ├── sink_router.rs          SinkRouter — per-source watermark filter (V3)

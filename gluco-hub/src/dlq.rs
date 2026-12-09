@@ -27,7 +27,7 @@
 //! enqueue and retry next cycle, as before) and **fatal** (Nightscout
 //! rejected the request terminally: `[NS002]` auth, `[NS003]` unexpected
 //! status such as 400). Classification is by the `[code]` prefix of
-//! `CoreError::Sink::message` — the same convention `main.rs` and the
+//! `CoreError::Sink::message` — the same convention `poller.rs` and the
 //! dryrun exit tables rely on — because the `Sink` trait's error type
 //! carries no structured retryable flag. On a fatal failure:
 //!

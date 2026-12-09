@@ -40,7 +40,7 @@ pub struct SinkRouter {
     /// wrapped sink, keyed by the `source_id` of the batch it came from.
     /// Keyed per-source (rather than one shared watermark) because
     /// multiple sources fan out to the same shared `SinkRouter` instances
-    /// — see `main.rs`'s `sinks_for_poller`, cloned into every per-source
+    /// — see `app.rs`'s `sinks_for_poller`, cloned into every per-source
     /// poll loop — and their readings are not chronologically comparable
     /// across sources (different patients' sensors, different clocks).
     /// A single shared watermark would let one source's advancing
@@ -376,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn watermarks_are_isolated_per_source() {
         // Two sources fan out to the SAME SinkRouter instance (as they do
-        // in main.rs: sinks_for_poller is cloned into every per-source
+        // in app.rs: sinks_for_poller is cloned into every per-source
         // poll loop). Source "a"'s readings are chronologically ahead of
         // source "b"'s. A prior bug used one shared watermark, so "a"
         // advancing it would silently and permanently filter out every
