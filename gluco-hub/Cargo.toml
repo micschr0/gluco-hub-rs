@@ -72,7 +72,7 @@ rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Only compile the Docker test harness with `integration-tests`.
-testcontainers = { version = "0.27", features = ["docker-compose"], optional = true }
+testcontainers = { version = "0.28", features = ["docker-compose"], optional = true }
 testcontainers-modules = { version = "0.15", features = ["mongo"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
