@@ -3,6 +3,10 @@
 # enforced on commit; the lint task checks default, all-feature and
 # minimal builds. Installed via `task setup`; requires go-task.
 # Bypass in a pinch with `git push --no-verify`.
+if ! command -v task >/dev/null 2>&1; then
+	echo "✗ go-task is missing. Install it (https://taskfile.dev) before pushing." >&2
+	exit 1
+fi
 if ! task lint; then
 	echo >&2
 	echo "✗ lint gate failed." >&2
