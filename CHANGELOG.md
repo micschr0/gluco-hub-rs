@@ -9,8 +9,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Reject invalid LibreLink Up authentication headers before sending requests.
+- **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
+  pushes (`[NS002]`/`[NS003]`, e.g. HTTP 400/401) no longer enqueue the batch;
+  already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3
+  consecutive fatal failures (counted in `cgm_dlq_poisoned_total`), so fresh
+  readings keep flowing.
+- **DLQ: chunked, cancellation-safe drain** — large queues drain in chunks of
+  500 with the remainder re-persisted after every chunk, so the poll loop's
+  per-sink push timeout can no longer starve a big DLQ of all progress.
+
+## [2026.1206.1] - 2026-12-06
+
+### Fixed
 
 - Update the `latest` and `stable` container aliases after signing a final CalVer release.
+
+## [2026.1206.0] - 2026-12-06
 
 ### Changed
 
@@ -258,7 +272,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Sink backfill via per-sink watermark** (V3) — each sink is now wrapped in a `SinkRouter` that tracks the highest reading timestamp it has successfully pushed. The fan-out only delivers strictly-newer readings per cycle. Two consequences: (a) the MQTT sink no longer republishes the full ~24 h `graphData` batch every minute — only the new reading; (b) when a sink fails, its watermark stays put and the next poll-cycle replays the missed window automatically (LLU's 24 h history covers most realistic outages — no on-disk DLQ required). New Prometheus counters `cgm_sink_filtered_total` and `cgm_sink_replayed_total` make the behaviour visible. Watermarks are in-memory and reset on restart (persisting them is tracked as part of the V3 DLQ work).
 - **Persistent dead-letter queue** (V3) — `DlqSink` sits between `SinkRouter` and the real sink. Failed pushes accumulate in a per-sink JSONL file at `<state_dir>/dlq/<sink>.jsonl` (atomic writes via `tempfile::NamedTempFile::persist`) and replay on the next successful push, surviving process restarts and outages longer than LLU's 24 h history. New config: `[state] dir` (default `./state`), `[dlq] enabled` (default `true`), `[dlq] max_entries` (default `10000` ≈ 35 days at the 5-min raster). Cap-exceeding entries drop oldest-first. Four new metrics: `cgm_dlq_enqueued_total{sink}`, `cgm_dlq_drained_total{sink}`, `cgm_dlq_evicted_total{sink}`, `cgm_dlq_size{sink}` gauge.
 
-[Unreleased]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.621.0...HEAD
+[Unreleased]: https://github.com/micschr0/gluco-hub-rs/compare/2026.1206.1...HEAD
+[2026.1206.1]: https://github.com/micschr0/gluco-hub-rs/compare/2026.1206.0...2026.1206.1
+[2026.1206.0]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.621.0...2026.1206.0
 [2026.621.0]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.607.2...v2026.621.0
 [2026.607.2]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.607.1...v2026.607.2
 [2026.607.1]: https://github.com/micschr0/gluco-hub-rs/compare/v2026.606.0...v2026.607.1
