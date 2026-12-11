@@ -13,6 +13,7 @@ Use `task <name>` for project commands. `Taskfile.yml` defines the feature matri
 | Task | Purpose |
 |---|---|
 | `task setup` | Install fmt-on-commit and check-on-push hooks; the push hook needs go-task |
+| `task clean` | Delete merged or remote-backed local branches and prune worktrees; reports dirty ones; needs go-task |
 | `task build` / `task build-release` | Build with an embedded SBOM via cargo-auditable |
 | `task build-all` | Build with LibreLink Up, Nightscout, and MQTT |
 | `task fmt` | Apply Rust formatting |
@@ -49,6 +50,7 @@ Use `task <name>` for project commands. `Taskfile.yml` defines the feature matri
 - For custom feature combinations, also lint and test the affected combination. Test error paths and rerun affected checks after changes. Preserve complete failure output.
 - Use `task check` for the standard local gate and `task check:full` for full pre-PR verification. Documentation-only and read-only tasks do not require Clippy. For workflow or task changes, validate syntax and exercise the changed commands.
 - Keep changes focused. Deliver via feature branches and PRs; never push directly to `main`, `master`, or `staging`. Promotion from `staging` to `main` requires a human decision.
+- After a merge, run `task clean` to delete local branches whose work is already in `origin/main` and to prune stale worktrees. It keeps `main`, `staging`, the current branch and checked-out worktrees, and only reports dirty ones.
 - Add an entry under `## [Unreleased]` in `CHANGELOG.md` for user-visible behavior changes. Keep this guide and its referenced docs with changes to the `CLAUDE.md` import.
 
 ## Read when relevant
