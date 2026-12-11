@@ -17,13 +17,15 @@
 //!   the poll task best-effort publishes `online: false`, and exits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
-use rustls_pemfile::Item;
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer,
+    pem::{Error as PemError, PemObject as _},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -405,32 +407,20 @@ fn build_client(
                 message: format!("read client key {key_path}: {e}"),
             })?;
 
-            let certs = rustls_pemfile::certs(&mut BufReader::new(std::io::Cursor::new(&cert_pem)))
+            let certs = CertificateDer::pem_reader_iter(cert_pem.as_slice())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| MqttError::ClientCert {
                     message: format!("parse client certificate: {e}"),
                 })?;
 
-            let key = {
-                let mut key_reader = BufReader::new(std::io::Cursor::new(&key_pem));
-                loop {
-                    match rustls_pemfile::read_one(&mut key_reader).map_err(|e| {
-                        MqttError::ClientCert {
-                            message: format!("read client key PEM: {e}"),
-                        }
-                    })? {
-                        Some(Item::Sec1Key(k)) => break k.into(),
-                        Some(Item::Pkcs1Key(k)) => break k.into(),
-                        Some(Item::Pkcs8Key(k)) => break k.into(),
-                        None => {
-                            return Err(MqttError::ClientCert {
-                                message: "no private key found in client key file".into(),
-                            });
-                        }
-                        _ => {}
-                    }
+            let key = PrivateKeyDer::from_pem_reader(key_pem.as_slice()).map_err(|e| {
+                MqttError::ClientCert {
+                    message: match e {
+                        PemError::NoItemsFound => "no private key found in client key file".into(),
+                        _ => format!("read client key PEM: {e}"),
+                    },
                 }
-            };
+            })?;
 
             // rustls-native-certs 0.8 returns CertificateResult, not Result.
             let mut root_store = RootCertStore::empty();
@@ -1185,16 +1175,91 @@ mod tests {
         (config, files)
     }
 
-    #[test]
-    fn mtls_loads_operator_certificate_and_private_key() {
-        let (config, _files) = mtls_config(TLS_CERT, TLS_KEY);
+    fn assert_mtls_certificates(cert_pem: &[u8], key_pem: &[u8], expected_pem: &[&[u8]]) {
+        use rumqttc::tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
+
+        let (config, _files) = mtls_config(cert_pem, key_pem);
         let (_, eventloop) = build_client(&config, None).unwrap();
         let rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Rustls(tls)) =
             eventloop.options.transport()
         else {
             panic!("mTLS must use the rustls configuration");
         };
-        assert!(tls.client_auth_cert_resolver.has_certs());
+        let identity = tls.client_auth_cert_resolver.resolve(&[], &[]).unwrap();
+        let expected: Vec<_> = expected_pem
+            .iter()
+            .map(|pem| CertificateDer::from_pem_slice(pem).unwrap())
+            .collect();
+        assert_eq!(identity.cert, expected);
+    }
+
+    #[test]
+    fn mtls_loads_certificate_chain_and_pkcs8_key_with_leading_pem_blocks() {
+        let cert_pem = [TLS_KEY, TLS_CERT, TLS_CERT].concat();
+        let malformed = b"-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n";
+        let key_pem = [TLS_CERT, TLS_KEY, malformed.as_slice()].concat();
+        assert_mtls_certificates(&cert_pem, &key_pem, &[TLS_CERT, TLS_CERT]);
+    }
+
+    fn pem_fixture(label: &str, der: &[u8]) -> Vec<u8> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let mut pem = format!("-----BEGIN {label}-----\n").into_bytes();
+        for line in STANDARD.encode(der).as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(format!("-----END {label}-----\n").as_bytes());
+        pem
+    }
+
+    #[test]
+    fn mtls_loads_sec1_key() {
+        use aws_lc_rs::{
+            encoding::{AsDer, EcPrivateKeyRfc5915Der},
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+        use rustls_pki_types::{PrivatePkcs8KeyDer, pem::PemObject as _};
+
+        let pkcs8 = PrivatePkcs8KeyDer::from_pem_slice(TLS_KEY).unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.secret_pkcs8_der())
+                .unwrap();
+        let sec1: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+        let key_pem = pem_fixture("EC PRIVATE KEY", sec1.as_ref());
+        assert_mtls_certificates(TLS_CERT, &key_pem, &[TLS_CERT]);
+    }
+
+    #[test]
+    fn mtls_loads_rsa_pkcs1_key_and_preserves_certificate_order() {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "MQTT Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let rsa = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let leaf = CertificateParams::new(vec!["mqtt-client.test".into()])
+            .unwrap()
+            .signed_by(&rsa, &issuer)
+            .unwrap();
+        let pkcs1 = yasna::parse_der(rsa.serialized_der(), |reader| {
+            reader.read_sequence(|fields| {
+                // Skip the PKCS#8 version and AlgorithmIdentifier.
+                fields.next().read_u8()?;
+                fields.next().read_der()?;
+                fields.next().read_bytes()
+            })
+        })
+        .unwrap();
+        let cert = pem_fixture("CERTIFICATE", leaf.der().as_ref());
+        let ca = pem_fixture("CERTIFICATE", issuer.der().as_ref());
+        let key = pem_fixture("RSA PRIVATE KEY", &pkcs1);
+        let cert_pem = [cert.as_slice(), ca.as_slice()].concat();
+        let key_pem = [TLS_CERT, key.as_slice(), TLS_KEY].concat();
+        assert_mtls_certificates(&cert_pem, &key_pem, &[&cert, &ca]);
     }
 
     #[test]
@@ -1219,6 +1284,34 @@ mod tests {
             .expect("malformed certificate");
         assert!(matches!(error, super::MqttError::ClientCert { .. }));
         assert!(error.to_string().contains("parse client certificate"));
+    }
+
+    #[test]
+    fn mtls_rejects_empty_certificate() {
+        let (config, _files) = mtls_config(b"", TLS_KEY);
+        let error = build_client(&config, None)
+            .err()
+            .expect("empty certificate");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("build TLS client config"));
+    }
+
+    #[test]
+    fn mtls_rejects_malformed_key_before_valid_key() {
+        let malformed = b"-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n";
+        let key_pem = [malformed.as_slice(), TLS_KEY].concat();
+        let (config, _files) = mtls_config(TLS_CERT, &key_pem);
+        let error = build_client(&config, None).err().expect("malformed key");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("read client key PEM"));
+    }
+
+    #[test]
+    fn mtls_rejects_empty_key_file() {
+        let (config, _files) = mtls_config(TLS_CERT, b"");
+        let error = build_client(&config, None).err().expect("empty key file");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert!(error.to_string().contains("no private key found"));
     }
 
     #[test]

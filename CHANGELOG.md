@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Load MQTT client certificates and private keys with the maintained rustls PEM parser.
+
 ### Fixed
 
 - **DLQ: fatal sink errors no longer poison the queue** — terminally rejected

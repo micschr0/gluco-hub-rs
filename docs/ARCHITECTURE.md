@@ -166,7 +166,7 @@ exit-code contracts are also keyed off these prefixes via
 | ----------------- | -------------------- | ------ |
 | `source-llu`      | `gluco-hub`         | **Default.** Real LibreLink Up source. Honours `[source.llu]`; takes precedence over `mock-source`. Activates `dep:sha2`. |
 | `sink-nightscout` | `gluco-hub`         | **Default.** Nightscout v3 sink. Honours `[sink.nightscout]`; fans out from the poller. Activates `dep:sha1`. |
-| `sink-mqtt`       | `gluco-hub`         | V5 MQTT v5 sink (rumqttc 0.25, rustls only). Honours `[sink.mqtt]`; LWT-driven `_health` topic, schema `v: 1` glucose payload, exponential reconnect backoff. Optional mTLS (`client_cert_file` + `client_key_file`), JWT-as-password for LLU, Tailscale MagicDNS discovery (`tailscale_hostname`). Activates `dep:rumqttc`, `dep:bytes`, `dep:tokio-util`, `dep:rustls-pemfile`, `dep:rustls-native-certs`. Bundled in published GHCR images. |
+| `sink-mqtt`       | `gluco-hub`         | V5 MQTT v5 sink (rumqttc 0.25, rustls only). Honours `[sink.mqtt]`; LWT-driven `_health` topic, schema `v: 1` glucose payload, exponential reconnect backoff. Optional mTLS (`client_cert_file` + `client_key_file`), JWT-as-password for LLU, Tailscale MagicDNS discovery (`tailscale_hostname`). Activates `dep:rumqttc`, `dep:bytes`, `dep:tokio-util`, `dep:rustls-pki-types`, `dep:rustls-native-certs`. Bundled in published GHCR images. |
 | `mock-source`     | `gluco-hub`, `gluco-hub-core` | In-memory canned source for offline tests; opt-in only. |
 
 `build_default_source(&Config)` and `build_sinks(&Config)` in

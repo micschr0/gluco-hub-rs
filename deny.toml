@@ -18,10 +18,8 @@ yanked = "deny"
 # WebPKI 0.103.16. The bans rule below prevents an old verifier via another parent.
 # Reassess on every rumqttc/TLS upgrade; no broker-pinning assumption is made.
 ignore = [
-    # Active PEM parsing reads operator-supplied mTLS certificates and keys.
-    # This is maintenance debt, not an unreachable-input claim. Direct migration
-    # is tracked in #127; rumqttc also retains the parser transitively.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 delegates to maintained rustls-pki-types; operator mTLS PEM is parsed; temporary maintenance exception pending #127 and rumqttc cleanup" },
+    # Operator mTLS PEM is now parsed directly by rustls-pki-types (#127).
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 remains transitive through rumqttc's Simple TLS configuration, which gluco-hub does not use; temporary maintenance exception pending rumqttc cleanup" },
     { id = "RUSTSEC-2026-0049", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; CRL verification uses no code from it; active rustls uses patched 0.103.16" },
     { id = "RUSTSEC-2026-0098", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; URI name constraints are processed by patched 0.103.16, not waived based on DNS-only usage" },
     { id = "RUSTSEC-2026-0099", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; active certificate verification uses patched 0.103.16, not broker pinning" },
