@@ -7,7 +7,7 @@ tasks:
       - task --list
 
   setup:
-    desc: One-time dev setup — install git hooks (fmt on commit, lint on push)
+    desc: One-time dev setup — install git hooks (fmt on commit, task check on push)
     cmds:
       - cargo install cargo-auditable --version 0.7.7 --locked
       - git config core.hooksPath .githooks
