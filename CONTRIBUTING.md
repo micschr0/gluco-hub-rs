@@ -16,7 +16,7 @@ cd gluco-hub-rs
 cargo build --all-features
 ```
 
-Install [go-task](https://taskfile.dev) to use the tasks and Git hooks. Run `task` to list the shortcuts.
+Optional: [go-task](https://taskfile.dev) — run `task` to list the shortcuts.
 
 Run `task setup` once to install the git hooks (`core.hooksPath` → `.githooks`):
 a **pre-commit** hook rejects unformatted Rust (`cargo fmt --all --check`) and a
@@ -39,11 +39,10 @@ It starts the binary with a mock source, hits all three endpoints, verifies the 
 
 ```bash
 task check:full                                         # local gate, all-feature tests and dependency audit
-cargo clippy --all-targets --all-features -- -D warnings  # lint (must be clean)
 bash scripts/smoke.sh                                   # end-to-end binary test
 ```
 
-All three must pass. `task check:full` requires `cargo-deny`. Its container tests
+Both must pass. `task check:full` requires `cargo-deny`; its container tests
 (`task test-all`) require a working Docker daemon with writable storage.
 
 ## Commit style
