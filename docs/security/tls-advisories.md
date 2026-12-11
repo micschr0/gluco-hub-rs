@@ -61,8 +61,8 @@ updates its direct dependency. Reassess if TLS configuration or CRL use changes.
   this is a temporary maintenance-risk exception, not an input-safety claim.
   Issue #127 owns direct migration; transitive removal also needs rumqttc work.
 - [RUSTSEC-2026-0440](https://rustsec.org/advisories/RUSTSEC-2026-0440.html):
-  astral-tokio-tar 0.6.4 comes from testcontainers 0.27.3, including the
-  testcontainers-modules 0.15.0 path. It implements container archive copying.
+  astral-tokio-tar 0.6.4 comes from testcontainers 0.28.0. It implements
+  container archive copying.
   Our Mosquitto fixture bind-mounts its configuration; no explicit archive-copy
   call was found in our tests. The crate is still compiled for tests, absent
   from the production dependency graph and
@@ -70,7 +70,7 @@ updates its direct dependency. Reassess if TLS configuration or CRL use changes.
   until testcontainers replaces it; do not treat container archive input as safe.
 - [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449.html):
   unsafe-libyaml 0.2.11 comes through serde_yaml 0.9.34+deprecated and
-  docker-compose-types 0.23.0, enabled by testcontainers' `docker-compose`
+  docker-compose-types 0.24.0, enabled by testcontainers' `docker-compose`
   feature. Nightscout tests parse the checked-in compose fixture. It is
   reachable in tests, absent from production, and has no patched release.
   Retain a separate maintenance exception until the compose parser is replaced.
