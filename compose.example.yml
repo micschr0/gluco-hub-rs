@@ -3,7 +3,7 @@
 services:
   gluco-hub:
     container_name: gluco-hub
-    image: ghcr.io/micschr0/gluco-hub:latest@sha256:8b327b866a15ec350bcd812321dc71306a64247658554327c71cd44b9b377856
+    image: ghcr.io/micschr0/gluco-hub:latest@sha256:064448d6ac69b9fa12912d5f74e84c9aa96d5758ded3c2f44dd1671137f049b9
     # build:
     #   context: .
     #   args:
