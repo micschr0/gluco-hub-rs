@@ -36,9 +36,6 @@ pub enum LluError {
 
     #[error("[LLU010] rate limited by LibreLink Up API; retry after {retry_after_secs}s")]
     RateLimited { retry_after_secs: u64 },
-
-    #[error("[LLU011] invalid LibreLink Up authentication header: {header}")]
-    InvalidHeader { header: &'static str },
 }
 
 impl LluError {
@@ -59,7 +56,6 @@ impl LluError {
             LluError::Unauthorized { .. } => "LLU008",
             LluError::NoConnection { .. } => "LLU009",
             LluError::RateLimited { .. } => "LLU010",
-            LluError::InvalidHeader { .. } => "LLU011",
         }
     }
 }

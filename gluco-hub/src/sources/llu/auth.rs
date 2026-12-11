@@ -316,7 +316,7 @@ impl LluAuthClient {
             .send_with_retry(
                 self.http
                     .get(&url)
-                    .headers(authorized_headers(tokens, &self.version)?),
+                    .headers(authorized_headers(tokens, &self.version)),
                 "connections",
             )
             .await?;
@@ -360,7 +360,7 @@ impl LluAuthClient {
             .send_with_retry(
                 self.http
                     .get(&url)
-                    .headers(authorized_headers(tokens, &self.version)?),
+                    .headers(authorized_headers(tokens, &self.version)),
                 "graph",
             )
             .await?;
@@ -818,37 +818,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LluError::Unauthorized { endpoint } if endpoint == "graph"));
         assert_eq!(err.error_code(), "LLU008");
-    }
-
-    #[tokio::test]
-    async fn malformed_auth_headers_do_not_send_requests() {
-        let server = MockServer::start().await;
-        let client = LluAuthClient::new()
-            .expect("client")
-            .with_base_url(server.uri());
-
-        let mut tokens = fake_tokens();
-        tokens.bearer = SecretString::from("invalid\nbearer");
-        let result = client.connections(&tokens, Region::Eu).await;
-        assert!(matches!(
-            result,
-            Err(LluError::InvalidHeader {
-                header: "authorization"
-            })
-        ));
-
-        let mut tokens = fake_tokens();
-        tokens.account_id_hash = "invalid\naccount".into();
-        let pid = PatientId::new("patient-1").expect("pid");
-        let result = client.graph(&tokens, Region::Eu, &pid).await;
-        assert!(matches!(
-            result,
-            Err(LluError::InvalidHeader {
-                header: "account-id"
-            })
-        ));
-        let requests = server.received_requests().await.expect("requests");
-        assert!(requests.is_empty());
     }
 
     // ── JWT heuristic tests ──
