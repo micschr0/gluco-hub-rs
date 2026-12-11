@@ -12,7 +12,7 @@ Use `task <name>` for project commands. `Taskfile.yml` defines the feature matri
 
 | Task | Purpose |
 |---|---|
-| `task setup` | Install fmt-on-commit and lint-on-push hooks; the push hook needs go-task |
+| `task setup` | Install fmt-on-commit and check-on-push hooks; the push hook needs go-task |
 | `task clean` | Delete merged or remote-backed local branches and prune worktrees; reports dirty ones; needs go-task |
 | `task build` / `task build-release` | Build with an embedded SBOM via cargo-auditable |
 | `task build-all` | Build with LibreLink Up, Nightscout, and MQTT |
