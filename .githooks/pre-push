@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
 # Heavier lint gate before code leaves your machine. Formatting is already
-# enforced on commit; here we run clippy with warnings-as-errors so red
-# lints never reach a PR. Installed via `task setup`.
+# enforced on commit; the lint task checks default, all-feature and
+# minimal builds. Installed via `task setup`; requires go-task.
 # Bypass in a pinch with `git push --no-verify`.
-if ! cargo clippy --all-targets -- -D warnings; then
+if ! task lint; then
 	echo >&2
-	echo "✗ clippy reported warnings." >&2
-	echo "  Fix them (or run 'task lint') before pushing." >&2
+	echo "✗ lint gate failed." >&2
+	echo "  Run 'task lint' to verify the fix before pushing." >&2
 	exit 1
 fi
