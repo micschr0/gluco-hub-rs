@@ -1135,9 +1135,11 @@ mod tests {
     }
 
     /// Inner sink for the cancellation test: call 1 fails retryably
-    /// (seeds the queue), call 2 succeeds, call 3+ never resolves.
+    /// (seeds the queue), call 2 succeeds, call 3+ never resolves and
+    /// signals that the drain reached it.
     struct HangingSink {
         calls: StdMutex<u32>,
+        stalled: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -1154,7 +1156,12 @@ mod tests {
             match n {
                 1 => retryable_err(),
                 2 => Ok(()),
-                _ => std::future::pending().await,
+                _ => {
+                    // Chunk 1 is delivered and persisted before the next
+                    // chunk starts, so this is a well-defined cancel point.
+                    self.stalled.notify_one();
+                    std::future::pending().await
+                }
             }
         }
     }
@@ -1164,18 +1171,21 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let inner = Arc::new(HangingSink {
             calls: StdMutex::new(0),
+            stalled: tokio::sync::Notify::new(),
         });
-        let dlq = DlqSink::open(inner, dir.path(), 10_000).unwrap();
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 10_000).unwrap();
         let batch: Vec<Reading> = (0..1200).map(|i| reading_at(1_000 + i)).collect();
         let _ = dlq.push(&batch).await; // seed: 1200 queued
         assert_eq!(dlq.current_size().await, 1200);
 
-        // 2nd cycle: chunk 1 succeeds, chunk 2 hangs — the surrounding
-        // timeout drops the push future mid-await, like the poll loop's
-        // per-sink timeout does.
-        let cancelled =
-            tokio::time::timeout(std::time::Duration::from_millis(200), dlq.push(&[])).await;
-        assert!(cancelled.is_err(), "push was cancelled by the timeout");
+        // 2nd cycle: chunk 1 succeeds, chunk 2 stalls — drop the push
+        // future there, like the poll loop's per-sink timeout does.
+        let mut push = Box::pin(dlq.push(&[]));
+        tokio::select! {
+            () = inner.stalled.notified() => {}
+            result = &mut push => panic!("push finished instead of stalling: {result:?}"),
+        }
+        drop(push);
 
         // Progress from chunk 1 survived the cancellation, on disk and
         // in memory.
