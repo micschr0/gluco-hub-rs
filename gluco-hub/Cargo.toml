@@ -25,7 +25,7 @@ sink-mqtt = ["dep:rumqttc", "dep:bytes", "dep:tokio-util", "dep:rustls-pki-types
 mock-source = ["gluco-hub-core/mock-source"]
 # Container-backed integration tests (V3+) — gated behind a feature
 # flag so they don't slow down every `cargo test`. CI runs them on
-# PRs against `main` or `staging`; local `task test-all` includes them and
+# PRs against `main`; local `task test-all` includes them and
 # requires Docker. `task check` runs without containers.
 integration-tests = ["sink-mqtt", "sink-nightscout", "mock-source", "dep:testcontainers", "dep:uuid"]
 

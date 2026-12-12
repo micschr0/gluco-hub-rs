@@ -49,8 +49,8 @@ Use `task <name>` for project commands. `Taskfile.yml` defines the feature matri
 - After changing Rust code, Cargo manifests or lockfile, or the toolchain, run `task lint` and the affected tests before handoff. Lint covers default, all-feature, and minimal builds without running containers.
 - For custom feature combinations, also lint and test the affected combination. Test error paths and rerun affected checks after changes. Preserve complete failure output.
 - Use `task check` for the standard local gate and `task check:full` for full pre-PR verification. Documentation-only and read-only tasks do not require Clippy. For workflow or task changes, validate syntax and exercise the changed commands.
-- Keep changes focused. Deliver via feature branches and PRs into `main`; never push directly to `main` or `master`. There is no `staging` branch and no promotion step.
-- After a merge, run `task clean` to delete local branches whose work is already in `origin/main` and to prune stale worktrees. It keeps `main`, `staging`, the current branch and checked-out worktrees, and only reports dirty ones.
+- Keep changes focused. Deliver via feature branches and PRs into `main`; never push directly to `main` or `master`. `main` is the only integration branch: there is no promotion branch and no `staging` remote.
+- After a merge, run `task clean` to delete local branches whose work is already in `origin/main` and to prune stale worktrees. It keeps `main`, `staging` (a leftover protected until the owner removes it), the current branch and checked-out worktrees, and only reports dirty ones.
 - Add an entry under `## [Unreleased]` in `CHANGELOG.md` for user-visible behavior changes. Keep this guide and its referenced docs with changes to the `CLAUDE.md` import.
 
 ## Read when relevant

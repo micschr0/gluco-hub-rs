@@ -5,5 +5,5 @@
 - **Grype:** Keep the `anchore/scan-action` severity cutoff aligned with `fail-on-severity` in [the Grype policy](../../.grype.yaml).
 - **zizmor:** Use bare workflow filenames in [ignore rules](../../zizmor.yml).
 - **Release tags:** Match the CalVer tags from [the release configuration](../../release.toml). The [release workflow](../../.github/workflows/release.yml) expects tags without a `v` prefix.
-- **Test coverage:** The [CI workflow](../../.github/workflows/ci.yml) tests production and minimal features, checks all-feature compilation, and runs container tests on PRs to `main` or `staging`. Cover new production features in the production test matrix and all-feature build; keep container-dependent tests in the integration lane.
+- **Test coverage:** The [CI workflow](../../.github/workflows/ci.yml) tests production and minimal features, checks all-feature compilation, and runs container tests on PRs to `main`. Cover new production features in the production test matrix and all-feature build; keep container-dependent tests in the integration lane.
 - **Tool versions:** Pin installed tools to specific versions and pin GitHub Actions to commit SHAs.
