@@ -1,11 +1,11 @@
 # Releases and versioning
 
-## Branches and promotion
+## Branches
 
-Use squash PRs to `main` for ordinary project work. Super Board feature branches
-target `staging` and go through QA, review, and its merge gate. Promotion from
-`staging` to `main` requires a human decision. The former `develop` branch was
-removed on 2026-06-07; validation runbooks use the `:main` image channel.
+Use squash PRs to `main` for all project work. Super Board feature branches
+target `main` and go through QA, review, and its merge gate. The former
+`staging` branch is no longer used. The former `develop` branch was removed on
+2026-06-07; validation runbooks use the `:main` image channel.
 
 ## Version policy
 

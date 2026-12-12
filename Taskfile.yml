@@ -42,7 +42,7 @@ tasks:
   test-all:
     desc: Run tests with all features (includes integration-tests — needs Docker)
     # CI splits this into: production features (test job) + integration-tests
-    # (container-backed job for PRs to main or staging) + check --all-features.
+    # (container-backed job for PRs to main) + check --all-features.
     cmd: cargo test --all-features --locked -- --test-threads=1
 
   test-verbose:

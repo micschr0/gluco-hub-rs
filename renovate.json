@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:best-practices", ":semanticCommits"],
   "labels": ["dependencies"],
-  "baseBranchPatterns": ["staging"],
+  "baseBranchPatterns": ["main"],
   "automerge": false,
 
   "timezone": "Europe/Berlin",
@@ -97,14 +97,14 @@
       "automerge": false
     },
     {
-      "description": "Hold non-major Cargo updates for 7d before the staging review gate",
+      "description": "Hold non-major Cargo updates for 7d before the review gate",
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["patch", "minor"],
       "minimumReleaseAge": "7 days",
       "automerge": false
     },
     {
-      "description": "Group GitHub Actions bumps for the staging review gate. SHA pinning is enforced by helpers:pinGitHubActionDigestsToSemver (via config:best-practices).",
+      "description": "Group GitHub Actions bumps for the review gate. SHA pinning is enforced by helpers:pinGitHubActionDigestsToSemver (via config:best-practices).",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest"],
       "groupName": "github-actions",
