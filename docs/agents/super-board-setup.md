@@ -22,13 +22,13 @@ straight to QA; bugs and features go through Building first. The orchestrator
 dispatches work; the assigned roles build, test, and review it. Record passing
 QA evidence before moving a card to Review.
 
-Board feature PRs target `staging`. Merge through the board's gate after QA
+Board feature PRs target `main`. Merge through the board's gate after QA
 and review. Route money, authentication, destructive schema changes, and PRs
 above the configured size threshold to the human gate. Live database
 migrations also require a human. For a blocked card, record what is needed and
 end the comment with `blocked-by:`.
 
-See [the release guide](releases.md) for promotion policy and
+See [the release guide](releases.md) for branch and release policy and
 [the issue format](issue-tracker.md) for ticket intake.
 
 ## Recovery
