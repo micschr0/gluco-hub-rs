@@ -141,8 +141,11 @@ impl LluSource {
         let tokens = self.ensure_tokens().await?;
         let connections = match self.client.connections(&tokens, self.creds.region).await {
             Ok(v) => v,
-            Err(LluError::Unauthorized { .. }) => {
-                warn!("llu connections rejected token, re-logging in");
+            Err(error @ (LluError::Unauthorized { .. } | LluError::InvalidHeader { .. })) => {
+                warn!(
+                    error_code = error.error_code(),
+                    "llu connections token unusable, re-logging in"
+                );
                 self.invalidate_tokens().await;
                 let tokens = self.ensure_tokens().await?;
                 self.client.connections(&tokens, self.creds.region).await?
@@ -163,8 +166,11 @@ impl LluSource {
             .await
         {
             Ok(v) => Ok(v),
-            Err(LluError::Unauthorized { .. }) => {
-                warn!("llu graph rejected token, re-logging in");
+            Err(error @ (LluError::Unauthorized { .. } | LluError::InvalidHeader { .. })) => {
+                warn!(
+                    error_code = error.error_code(),
+                    "llu graph token unusable, re-logging in"
+                );
                 self.invalidate_tokens().await;
                 let tokens = self.ensure_tokens().await?;
                 self.client

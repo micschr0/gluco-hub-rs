@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **LLU: unusable authentication headers are rejected, not dropped** — a bearer
+  token or account-id that cannot become an HTTP header value now fails with
+  `[LLU011]` before any request is sent and triggers one token refresh, instead
+  of sending the request without those headers.
 - **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
   pushes (`[NS002]`/`[NS003]`, e.g. HTTP 400/401) no longer enqueue the batch;
   already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3

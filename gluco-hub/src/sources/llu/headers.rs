@@ -7,6 +7,7 @@ use reqwest::header::{
 use secrecy::ExposeSecret;
 
 use super::auth::LluTokens;
+use super::error::LluError;
 
 /// LibreLink Up app version sent in the `version` header. LibreView
 /// occasionally rejects older values, so this is overridable at runtime.
@@ -49,16 +50,19 @@ pub fn base_headers(version: &str) -> HeaderMap {
 }
 
 /// Headers for an authenticated request: base + Bearer token + account-id.
-pub fn authorized_headers(tokens: &LluTokens, version: &str) -> HeaderMap {
+pub fn authorized_headers(tokens: &LluTokens, version: &str) -> Result<HeaderMap, LluError> {
     let mut headers = base_headers(version);
     let bearer = format!("Bearer {}", tokens.bearer.expose_secret());
-    if let Ok(value) = HeaderValue::from_str(&bearer) {
-        headers.insert(AUTHORIZATION, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&tokens.account_id_hash) {
-        headers.insert(HEADER_ACCOUNT_ID, value);
-    }
-    headers
+    let value = HeaderValue::from_str(&bearer).map_err(|_| LluError::InvalidHeader {
+        header: "authorization",
+    })?;
+    headers.insert(AUTHORIZATION, value);
+    let value =
+        HeaderValue::from_str(&tokens.account_id_hash).map_err(|_| LluError::InvalidHeader {
+            header: "account-id",
+        })?;
+    headers.insert(HEADER_ACCOUNT_ID, value);
+    Ok(headers)
 }
 
 #[cfg(test)]
