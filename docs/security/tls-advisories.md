@@ -119,10 +119,11 @@ reports it as a directory. The file is visible and readable; the earlier
 fixture-visibility diagnosis was incorrect. The existing publish test fails
 before this change and passes with the directory mount and named network.
 
-For a runner without Docker's default bridge, select an existing test network:
+For a runner without Docker's default bridge, replace `gluco-test-network` with
+the name of an existing test network:
 
 ```sh
-GLUCO_HUB_TEST_DOCKER_NETWORK=gluco-super-board-recovery \
+GLUCO_HUB_TEST_DOCKER_NETWORK=gluco-test-network \
   cargo test --all-features --locked -- --test-threads=1
 ```
 

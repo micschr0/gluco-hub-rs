@@ -1,7 +1,7 @@
 @AGENTS.md
 
 Read the relevant guides in [docs/agents/](docs/agents/) when working on CI,
-releases, integrations, or Super Board.
+releases, or integrations.
 
 ## Claude Code setup
 

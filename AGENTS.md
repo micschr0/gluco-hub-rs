@@ -62,4 +62,4 @@ Use `task <name>` for project commands. `Taskfile.yml` defines the feature matri
 - **Source wiring, MQTT test config, or Renovate:** Read [development notes](docs/agents/development-notes.md).
 - **Releases and versioning:** Follow [the release guide](docs/agents/releases.md); let `cargo release` update version numbers.
 - **Tracking work:** Follow [the issue format](docs/agents/issue-tracker.md).
-- **Super Board setup, recovery, or authentication:** Read [the board setup guide](docs/agents/super-board-setup.md).
+- **Project board:** Load the `projektboard` skill when the user explicitly requests it.
