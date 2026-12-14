@@ -13,13 +13,13 @@ publish = false
 
 [features]
 default = ["source-llu", "sink-nightscout"]
-source-llu = ["dep:sha2", "jiff/tzdb-bundle-always"]
-sink-nightscout = ["dep:sha1"]
+source-llu = ["dep:reqwest", "dep:sha2", "jiff/tzdb-bundle-always"]
+sink-nightscout = ["dep:reqwest", "dep:sha1"]
 # V2: real MQTT v5 sink backed by rumqttc + rustls. Pulls in the
 # rumqttc client, the bytes crate (LastWill payload), and tokio-util
 # (CancellationToken for graceful shutdown). Also pulls in rustls-pki-types
 # and rustls-native-certs for mTLS client certificate support.
-sink-mqtt = ["dep:rumqttc", "dep:bytes", "dep:tokio-util", "dep:rustls-pki-types", "dep:rustls-native-certs"]
+sink-mqtt = ["dep:reqwest", "dep:rumqttc", "dep:bytes", "dep:tokio-util", "dep:rustls-pki-types", "dep:rustls-native-certs"]
 # Enables the in-memory `MockSource` fixture so the HTTP API can be
 # exercised end-to-end before the LibreLink Up source lands.
 mock-source = ["gluco-hub-core/mock-source"]
@@ -44,7 +44,7 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 
 axum = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 
@@ -82,6 +82,12 @@ http-body-util = "0.1"
 aws-lc-rs = { version = "1.19", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 yasna = "0.6"
+
+# Dev-dependencies used only by feature-gated tests (wiremock, rcgen, yasna,
+# aws-lc-rs) are reported as unused under --no-default-features by Cargo 1.100's
+# unused_dependencies lint.
+[lints.cargo]
+unused_dependencies = "allow"
 
 # `cargo release` rewrites the workspace CHANGELOG.md from this crate
 # (the binary). The library crate inherits no replacements, so the
