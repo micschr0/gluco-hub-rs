@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`task clean`: recognize squash-merged branches** — `scripts/clean-git.sh`
+  now also deletes a local branch when a merged PR for its head ref has a merge
+  commit in `origin/main`, falling back to the existing rules if `gh` fails.
 - **Git hooks: push gate works without go-task** — `.githooks/pre-push` runs
   `task check` when go-task is available and otherwise runs the same gate
   through `scripts/check.sh`, so the check is never skipped.
