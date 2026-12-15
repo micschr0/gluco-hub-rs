@@ -70,10 +70,7 @@ tasks:
 
   check:
     desc: Check formatting, lint and run production and minimal tests without Docker
-    cmds:
-      - task: fmt-check
-      - task: lint
-      - task: test-production
+    cmd: bash scripts/check.sh
 
   check:full:
     desc: Full pre-PR gate including container tests and dependency audit (needs Docker and cargo-deny)

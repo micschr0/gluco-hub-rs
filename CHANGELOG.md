@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Git hooks: push gate works without go-task** — `.githooks/pre-push` runs
+  `task check` when go-task is available and otherwise runs the same gate
+  through `scripts/check.sh`, so the check is never skipped.
 - **LLU: unusable authentication headers are rejected, not dropped** — a bearer
   token or account-id that cannot become an HTTP header value now fails with
   `[LLU011]` before any request is sent and triggers one token refresh, instead
