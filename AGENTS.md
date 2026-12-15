@@ -14,7 +14,7 @@ The check-on-push hook runs `task check`, or `bash scripts/check.sh` with the sa
 | Task | Purpose |
 |---|---|
 | `task setup` | Install fmt-on-commit and check-on-push hooks |
-| `task clean` | Delete merged or remote-backed local branches and prune worktrees; reports dirty ones; needs go-task |
+| `task clean` | Delete merged or remote-backed local branches (including squash-merged PRs when `gh` is available) and prune worktrees; reports dirty ones; needs go-task |
 | `task build` / `task build-release` | Build with an embedded SBOM via cargo-auditable |
 | `task build-all` | Build with LibreLink Up, Nightscout, and MQTT |
 | `task fmt` | Apply Rust formatting |
