@@ -9,15 +9,16 @@ Rust stable, edition 2024. Tokio + axum; config + serde (TOML and environment ov
 ## Commands
 
 Use `task <name>` for project commands. `Taskfile.yml` defines the feature matrix; `task --list` lists the shortcuts.
+The check-on-push hook runs `task check`, or `bash scripts/check.sh` with the same commands when go-task is not installed.
 
 | Task | Purpose |
 |---|---|
-| `task setup` | Install fmt-on-commit and check-on-push hooks; the push hook needs go-task |
+| `task setup` | Install fmt-on-commit and check-on-push hooks |
 | `task clean` | Delete merged or remote-backed local branches and prune worktrees; reports dirty ones; needs go-task |
 | `task build` / `task build-release` | Build with an embedded SBOM via cargo-auditable |
 | `task build-all` | Build with LibreLink Up, Nightscout, and MQTT |
 | `task fmt` | Apply Rust formatting |
-| `task check` | Check formatting, lint, and test production and minimal builds without Docker; leaves source files unchanged |
+| `task check` | Check formatting, lint, and test production and minimal builds without Docker; leaves source files unchanged (`scripts/check.sh`) |
 | `task check:full` | Full pre-PR gate with container tests and dependency audit; needs Docker and cargo-deny |
 | `task run` / `task run-config` | Run with defaults or `config.toml` |
 
