@@ -17,10 +17,21 @@ The check-on-push hook runs `task check`, or `bash scripts/check.sh` with the sa
 | `task clean` | Delete merged or remote-backed local branches (including squash-merged PRs when `gh` is available) and prune worktrees; reports dirty ones; needs go-task |
 | `task build` / `task build-release` | Build with an embedded SBOM via cargo-auditable |
 | `task build-all` | Build with LibreLink Up, Nightscout, and MQTT |
+| `task test` | Run tests |
+| `task test-production` | Run production-feature and minimal-build tests without Docker |
+| `task test-all` | Run tests with all features (includes integration tests; needs Docker) |
+| `task test-verbose` | Run tests with output |
+| `task lint` | Lint default, all-feature, and minimal builds (warnings as errors; no Docker) |
 | `task fmt` | Apply Rust formatting |
+| `task fmt-check` | Check formatting without applying |
+| `task audit` | Check dependencies with cargo-deny |
 | `task check` | Check formatting, lint, and test production and minimal builds without Docker; leaves source files unchanged (`scripts/check.sh`) |
 | `task check:full` | Full pre-PR gate with container tests and dependency audit; needs Docker and cargo-deny |
 | `task run` / `task run-config` | Run with defaults or `config.toml` |
+| `task docker` | Build container image `gluco-hub:dev` |
+| `task release:dry` | Preview today's CalVer release (dry-run, no tag/push) |
+| `task release` | Cut today's CalVer release (commits, tags, pushes) |
+| `task release:patch` | Same-day hotfix release |
 
 ## Architecture
 
