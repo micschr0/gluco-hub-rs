@@ -3,11 +3,14 @@
  * Extracted from mock-server.mjs so Playwright workers can spin up their own
  * instance without spawning a subprocess.
  *
- * Returns { server, port } where port is the actual bound port (which may
- * differ from the requested port if a random port was requested with 0).
+ * Returns { server, port, control } where port is the actual bound port (which
+ * may differ from the requested port if a random port was requested with 0).
+ * Pass `{ auth: true }` to require the Clock View session cookie on data
+ * endpoints; `control` exposes failure injection helpers for renewal tests.
  */
 
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +29,8 @@ const DEFAULT_CONFIG = {
   pollMs: 60000,
   eink: false,
   dark: null,
+  auth: false,
+  sessionTtlMs: 300000,
 };
 
 function buildConfigScript(overrides = {}) {
@@ -33,10 +38,11 @@ function buildConfigScript(overrides = {}) {
   const unit = JSON.stringify(cfg.unit);
   const dark = cfg.dark === null ? 'null' : cfg.dark;
   const eink = cfg.eink ? 'true' : 'false';
-  return `<script>window.CLOCK_CONFIG = {unit:${unit},lo:${cfg.lo},hi:${cfg.hi},patientLabel:null,pollMs:${cfg.pollMs},eink:${eink},dark:${dark}};</script>`;
+  const auth = cfg.auth ? 'true' : 'false';
+  return `<script>window.CLOCK_CONFIG = {unit:${unit},lo:${cfg.lo},hi:${cfg.hi},patientLabel:null,pollMs:${cfg.pollMs},eink:${eink},dark:${dark},auth:${auth},sessionTtlMs:${cfg.sessionTtlMs}};</script>`;
 }
 
-function serveClockHtml(res, overrides = {}) {
+function serveClockHtml(res, overrides = {}, auth = null) {
   let html;
   try {
     html = fs.readFileSync(CLOCK_HTML_PATH, 'utf8');
@@ -46,7 +52,11 @@ function serveClockHtml(res, overrides = {}) {
     return;
   }
 
-  const inject = buildConfigScript(overrides);
+  const inject = buildConfigScript({
+    ...overrides,
+    auth: Boolean(auth),
+    sessionTtlMs: auth ? auth.sessionTtlMs : DEFAULT_CONFIG.sessionTtlMs,
+  });
   const injected = html.includes('</head>')
     ? html.replace('</head>', `${inject}</head>`)
     : inject + html;
@@ -84,13 +94,15 @@ function makeHistory() {
   }));
 }
 
-function startSseStream(res) {
+function startSseStream(res, control = null) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-store',
     'X-Accel-Buffering': 'no',
     'Connection': 'keep-alive',
   });
+
+  if (control) control.sseClients.add(res);
 
   const send = (event, data) => {
     if (!res.writableEnded) {
@@ -135,6 +147,7 @@ function startSseStream(res) {
     clearTimeout(t1);
     clearTimeout(t2);
     clearInterval(ka);
+    if (control) control.sseClients.delete(res);
   });
 }
 
@@ -148,18 +161,125 @@ function parseQueryOverrides(searchString) {
   return overrides;
 }
 
-function handleClockRequest(relPath, req, res, queryOverrides = {}) {
+function getCookie(header, name) {
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
+  }
+  return null;
+}
+
+function sessionCookie(session) {
+  return `gluco_clock=${session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=300`;
+}
+
+function unauthorizedJson(res) {
+  res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ error_code: 'AUTH001', message: 'missing or invalid token' }));
+}
+
+function isAuthorized(req, auth) {
+  if (!auth) return true;
+  if (req.headers.authorization === `Bearer ${auth.bearer}`) return true;
+  const cookie = getCookie(req.headers.cookie, 'gluco_clock');
+  return Boolean(cookie && auth.sessions.has(cookie));
+}
+
+function createAuth(options) {
+  if (!options.auth) return null;
+  const cfg = typeof options.auth === 'object' ? options.auth : {};
+  return {
+    bearer: cfg.bearer || 'TESTTOKEN',
+    sessionTtlMs: cfg.sessionTtlMs || DEFAULT_CONFIG.sessionTtlMs,
+    sessions: new Set(),
+  };
+}
+
+function createControl() {
+  return {
+    failRenewalStatus: 502,
+    failRenewalRemaining: 0,
+    sseClients: new Set(),
+    dropSse() {
+      for (const res of this.sseClients) {
+        if (!res.writableEnded) res.destroy();
+      }
+      this.sseClients.clear();
+    },
+  };
+}
+
+function handleClockRequest(relPath, req, res, queryOverrides = {}, ctx = {}) {
+  const { params, auth, control } = ctx;
   const clean = relPath.split('?')[0];
+
   if (clean === '/clock' || clean === '/clock/') {
-    serveClockHtml(res, queryOverrides);
-  } else if (clean === '/clock/state') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(makeState()));
-  } else if (clean === '/clock/events') {
-    startSseStream(res);
-  } else if (clean === '/clock/history') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(makeHistory()));
+    serveClockHtml(res, queryOverrides, auth);
+  } else if (clean === '/clock/session') {
+    if (!auth) {
+      res.writeHead(303, {
+        Location: '../clock',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+    if (control && control.failRenewalRemaining > 0) {
+      control.failRenewalRemaining -= 1;
+      res.writeHead(control.failRenewalStatus || 502, {
+        'Content-Type': 'text/plain',
+        'Cache-Control': 'no-store',
+      });
+      res.end('transient upstream error');
+      return;
+    }
+    const token = params ? params.get('token') : null;
+    if (token !== null) {
+      if (token !== auth.bearer) {
+        unauthorizedJson(res);
+        return;
+      }
+      const session = randomUUID();
+      auth.sessions.add(session);
+      res.writeHead(303, {
+        Location: '../clock',
+        'Set-Cookie': sessionCookie(session),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+    const cookie = getCookie(req.headers.cookie, 'gluco_clock');
+    if (cookie && auth.sessions.has(cookie)) {
+      const session = randomUUID();
+      auth.sessions.add(session);
+      res.writeHead(204, {
+        'Set-Cookie': sessionCookie(session),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+    unauthorizedJson(res);
+  } else if (clean === '/clock/state' || clean === '/clock/history' || clean === '/clock/events') {
+    if (!isAuthorized(req, auth)) {
+      unauthorizedJson(res);
+      return;
+    }
+    if (clean === '/clock/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(makeState()));
+    } else if (clean === '/clock/events') {
+      startSseStream(res, control);
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(makeHistory()));
+    }
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end(`Not found: ${clean}`);
@@ -169,20 +289,24 @@ function handleClockRequest(relPath, req, res, queryOverrides = {}) {
 /**
  * Start the mock server.
  * @param {number} port - Port to listen on (use 0 for random).
- * @returns {Promise<{server: http.Server, port: number}>}
+ * @param {{ auth?: boolean | { bearer?: string, sessionTtlMs?: number } }} [options]
+ * @returns {Promise<{server: http.Server, port: number, control: object}>}
  */
-export function createMockServer(port = 0) {
+export function createMockServer(port = 0, options = {}) {
   return new Promise((resolve, reject) => {
+    const auth = createAuth(options);
+    const control = createControl();
     const server = http.createServer((req, res) => {
       const urlObj = new URL(req.url, `http://localhost`);
       const pathname = urlObj.pathname;
       const queryOverrides = parseQueryOverrides(urlObj.search.slice(1));
+      const ctx = { params: urlObj.searchParams, auth, control };
 
       if (pathname.startsWith(INGRESS_PREFIX)) {
         const relPath = pathname.slice(INGRESS_PREFIX.length) || '/';
-        handleClockRequest(relPath, req, res, queryOverrides);
+        handleClockRequest(relPath, req, res, queryOverrides, ctx);
       } else {
-        handleClockRequest(pathname, req, res, queryOverrides);
+        handleClockRequest(pathname, req, res, queryOverrides, ctx);
       }
     });
 
@@ -190,7 +314,7 @@ export function createMockServer(port = 0) {
 
     server.listen(port, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, port: addr.port });
+      resolve({ server, port: addr.port, control });
     });
   });
 }

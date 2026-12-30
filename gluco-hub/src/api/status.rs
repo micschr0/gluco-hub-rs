@@ -137,6 +137,7 @@ mod tests {
             clock_history: crate::api::new_history(),
             mqtt_connected: None,
             dlq_depth: None,
+            clock_sessions: crate::api::new_clock_sessions(),
         }
     }
 
