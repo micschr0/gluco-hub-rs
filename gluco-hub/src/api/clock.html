@@ -1247,12 +1247,13 @@
       clearInterval(renewTid);
       renewTid = null;
     }
-    showOverlay('Session expired — reload to reconnect');
+    showOverlay('Session expired — reload or reopen the Clock View link');
   }
 
   // Renew the HttpOnly session cookie while the display stays open. Returns
-  // true on renewal (204), false when the server says 401 (expired), and null
-  // on transient network errors so the caller can keep retrying.
+  // true on renewal (2xx), false only when the server says 401 (expired), and
+  // null on transient network or non-401 HTTP errors (e.g. 502/503 from a
+  // restarting upstream or proxy) so the caller can keep retrying.
   async function renewSession() {
     if (!AUTH_ENABLED || authExpired) return null;
     try {
@@ -1264,7 +1265,7 @@
         showExpired();
         return false;
       }
-      return r.ok;
+      return r.ok ? true : null;
     } catch (_) {
       return null;
     }

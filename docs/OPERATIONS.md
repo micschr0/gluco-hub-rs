@@ -63,7 +63,9 @@ under any ingress prefix. The page then loads its state/history/events with
 the cookie; the cookie is rejected on `/glucose/*` and `/metrics`. Long-lived
 displays renew the cookie automatically while open; if renewal returns `401`
 the page stops reconnecting and shows an explicit "Session expired" overlay
-until reloaded and re-authenticated.
+until reloaded (reverse-proxy header flow) or re-authenticated via the
+one-time `/clock/session` link (direct exchange flow). Transient proxy or
+upstream errors during renewal are retried instead of ending the session.
 
 The exchange request carries the bearer in its query string. gluco-hub's
 request tracing logs only the path (never the query), and the redirect uses
