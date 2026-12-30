@@ -188,7 +188,7 @@ readinessProbe:
 ```mermaid
 graph TB
     subgraph "Dockerfile — 4-stage cargo-chef build"
-        S1["Stage 1 · chef\nrust:1.87.0-bookworm\ncmake · cargo-chef"]
+        S1["Stage 1 · chef\nrust:1.101.0-bookworm\ncmake · cargo-chef"]
         S2["Stage 2 · planner\nmanifests + stubs\n→ recipe.json"]
         S3["Stage 3 · build\ncargo chef cook (deps)\n→ cargo build --release"]
         S4["Stage 4 · runtime\ndistroless/cc-debian13:nonroot\nuid 65532 · no shell"]
@@ -198,7 +198,35 @@ graph TB
 
 Docker caches the dep-cook layer until `Cargo.lock` or `Cargo.toml` changes. Source edits rebuild only from the `cargo build` step.
 
+Both base images are digest-pinned in the `Dockerfile`:
+- builder — `rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19`
+- runtime — `gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd`
+
 `GLUCO_HUB_GIT_SHA` populates `gluco_hub_build_info{git_sha=…}`; `BUILD_DATE` sets `org.opencontainers.image.created`.
+
+### Multi-arch runtime verification
+
+`release.yml` builds and Grype-scans `linux/amd64` and `linux/arm64` on native runners. Verified on 2026-12-30 against `ghcr.io/micschr0/gluco-hub:sha-d43214f` (release run 52839202581, all build/scan/manifest jobs passed) with the image's uid/gid 65532 on both architectures (arm64 under `qemu-aarch64` 9.2.1):
+
+| Check | Verified result |
+| --- | --- |
+| Startup and `/healthz` | `run` serves HTTP `200` with `{"status":"ok","version":"2026.1206.1"}` |
+| State dir and permissions | `/app/state` writable; `/usr/local/bin` denied; no `/bin/sh` in image |
+| DNS and TLS/CA | hostname resolves; TLS validation loads `/etc/ssl/certs/ca-certificates.crt` (untrusted rejected, local test CA accepted) |
+| Graceful shutdown | `SIGTERM` logs `shutdown signal received` and exits `0` |
+
+Smoke-check either published architecture (arm64 needs QEMU binfmt when not on arm64 hardware):
+
+```sh
+docker run --rm --platform linux/amd64 ghcr.io/micschr0/gluco-hub:sha-d43214f --help
+docker run --rm --platform linux/arm64 ghcr.io/micschr0/gluco-hub:sha-d43214f --help
+docker run --rm --platform linux/arm64 --name gluco-smoke \
+  -e GLUCO_HUB__HTTP__BIND=0.0.0.0:8080 -p 127.0.0.1:8080:8080 \
+  ghcr.io/micschr0/gluco-hub:sha-d43214f run
+# In another shell: curl -fsS http://127.0.0.1:8080/healthz; then docker stop gluco-smoke
+```
+
+Local builds can target one platform with `docker buildx build --platform linux/amd64 -t gluco-hub:dev .` (swap `linux/arm64`).
 
 ### Dead-letter queue (V3)
 
