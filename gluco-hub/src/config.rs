@@ -109,12 +109,15 @@ pub struct HttpConfig {
 
     pub bind: SocketAddr,
 
-    /// Optional Bearer token. When set, `/glucose/*` and the Clock View
-    /// data endpoints (`/clock/state`, `/clock/history`, `/clock/events`)
-    /// require `Authorization: Bearer <token>`. Supply via
-    /// `GLUCO_HUB__HTTP__BEARER_TOKEN`. `/healthz`, `/metrics`, and the
-    /// Clock View HTML shell (`/clock`, `/`) stay public regardless — the
-    /// shell embeds display config only, never a reading.
+    /// Optional Bearer token. When set, `/metrics` and `/glucose/*` require
+    /// `Authorization: Bearer <token>`. Supply via
+    /// `GLUCO_HUB__HTTP__BEARER_TOKEN`. The Clock View data endpoints
+    /// (`/clock/state`, `/clock/history`, `/clock/events`) accept that header
+    /// OR a short-lived HttpOnly cookie minted by `/clock/session` or by
+    /// `/clock` when the header is present; the cookie is rejected on
+    /// `/glucose/*` and `/metrics`. `/healthz` and the Clock View HTML shell
+    /// (`/clock`, `/`) stay public — the shell embeds display config only,
+    /// never a reading or the configured token.
     /// Ignored (with a startup warning) when `enabled = false`.
     #[serde(default)]
     pub bearer_token: Option<SecretString>,
