@@ -6,7 +6,7 @@ rules:
   # ---------- ci.yml ----------
   #
   # actions-rust-lang/setup-rust-toolchain is pinned to a commit SHA
-  # that maps to tag v1.16.1. The `# v1.16.1` comment on the `uses:`
+  # that maps to tag v2.0.2. The `# v2.0.2` comment on the `uses:`
   # line is for humans only; the action does not resolve a branch ref.
   stale-action-refs:
     ignore:
