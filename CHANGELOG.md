@@ -31,6 +31,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   token or account-id that cannot become an HTTP header value now fails with
   `[LLU011]` before any request is sent and triggers one token refresh, instead
   of sending the request without those headers.
+- **Clock View works with `bearer_token`** — `/clock/state`, `/clock/history`,
+  and `/clock/events` now authenticate with a short-lived `HttpOnly`,
+  `SameSite=Strict` cookie scoped to the Clock View data endpoints (accepted
+  only there, rejected on `/glucose/*` and `/metrics`). The cookie is minted
+  by `/clock` when the Bearer header is present or by the one-time
+  `GET /clock/session?token=<bearer>` exchange; long-lived displays renew it
+  automatically and show an expired-session overlay on HTTP 401 instead of
+  reconnecting forever.
 - **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
   pushes (`[NS002]`/`[NS003]`, e.g. HTTP 400/401) no longer enqueue the batch;
   already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3
@@ -42,7 +50,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **DLQ: persistence leaves the async runtime free** — snapshot writes,
   deletes and poison appends run on the blocking pool while the queue lock
   stays with the caller, so a slow or paused filesystem no longer occupies a
-  Tokio worker; a cancelled push still finishes its started update in order.
+  Tokio worker. Disk operations are ordered per sink by a monotonic
+  generation under an apply lock, so a cancelled older in-flight write
+  cannot overwrite or delete newer queued state or resurrect a deleted queue.
 
 ## [2026.1206.1] - 2026-12-06
 
