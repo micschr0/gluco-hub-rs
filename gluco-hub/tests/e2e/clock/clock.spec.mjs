@@ -75,6 +75,14 @@ async function waitForValueNotDashes(page) {
   await expect(page.locator('#sgv')).not.toHaveText('--', { timeout: 5000 });
 }
 
+async function closeMockServer(server, control) {
+  await new Promise((resolve) => {
+    control.dropSse();
+    server.close(resolve);
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Direct load — initial state + zone + SSE update
 // ---------------------------------------------------------------------------
@@ -368,5 +376,68 @@ test('ingress prefix: all clock API requests preserve /api/hassio_ingress/TESTTO
   console.log('\n=== Ingress request URLs observed ===');
   for (const r of capturedRequests) {
     console.log(' ', r);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 6: Auth renewal — transient non-401 renewal error must keep reconnecting
+// ---------------------------------------------------------------------------
+
+test('auth renewal: transient 502 during SSE reconnect retries and keeps updating', async ({ page }) => {
+  const { server, port, control } = await createMockServer(0, { auth: true });
+  try {
+    const eventsRequests = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/clock/events')) eventsRequests.push(req.url());
+    });
+
+    // One-time exchange sets the HttpOnly session cookie and redirects to /clock.
+    await page.goto(`http://127.0.0.1:${port}/clock/session?token=TESTTOKEN`);
+    await expect(page.locator('#sgv')).toHaveText('120', { timeout: 5000 });
+    await expect(page.locator('#sgv')).toHaveText('45', { timeout: 5000 });
+
+    const eventsBefore = eventsRequests.length;
+    // Simulate an upstream/proxy restart during SSE reconnect: the next
+    // /clock/session renewal returns 502, then normal operation resumes.
+    control.failRenewalStatus = 502;
+    control.failRenewalRemaining = 1;
+    control.dropSse();
+
+    // The display must not silently freeze after the transient 502; it must
+    // open a fresh SSE stream and render the second reading (210).
+    await expect(page.locator('#sgv')).toHaveText('210', { timeout: 9000 });
+    expect(eventsRequests.length).toBeGreaterThan(eventsBefore);
+    await expect(page.locator('#state-overlay')).not.toHaveClass(/visible/);
+  } finally {
+    await closeMockServer(server, control);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 7: Auth renewal — 401 shows explicit expired state and stops reconnecting
+// ---------------------------------------------------------------------------
+
+test('auth renewal: 401 shows expired overlay and stops SSE reconnect loop', async ({ page }) => {
+  const { server, port, control } = await createMockServer(0, { auth: true });
+  try {
+    const eventsRequests = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/clock/events')) eventsRequests.push(req.url());
+    });
+
+    await page.goto(`http://127.0.0.1:${port}/clock/session?token=TESTTOKEN`);
+    await expect(page.locator('#sgv')).toHaveText('45', { timeout: 5000 });
+
+    control.failRenewalStatus = 401;
+    control.failRenewalRemaining = 1;
+    control.dropSse();
+
+    await expect(page.locator('#state-text')).toContainText('Session expired', { timeout: 5000 });
+    await expect(page.locator('#state-overlay')).toHaveClass(/visible/);
+    const eventsAfterExpiry = eventsRequests.length;
+    await page.waitForTimeout(2500);
+    expect(eventsRequests.length).toBe(eventsAfterExpiry);
+  } finally {
+    await closeMockServer(server, control);
   }
 });

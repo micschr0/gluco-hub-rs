@@ -1244,6 +1244,7 @@ dependencies = [
  "clap",
  "config",
  "futures",
+ "getrandom 0.4.3",
  "gluco-hub-core",
  "http-body-util",
  "jiff 1.1.1",

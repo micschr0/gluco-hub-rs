@@ -782,9 +782,10 @@
   // -------------------------------------------------------------------------
 
   // The Rust server embeds config here before serving the file:
-  //   window.CLOCK_CONFIG = { unit, lo, hi, patientLabel, pollMs, eink, dark };
+  //   window.CLOCK_CONFIG = { unit, lo, hi, patientLabel, pollMs, eink, dark, auth, sessionTtlMs };
   // `patientLabel` is null unless an abbreviated label is configured (never a
-  // full name — PHI). Numeric thresholds are always mg/dL.
+  // full name — PHI). Numeric thresholds are always mg/dL. `auth` and
+  // `sessionTtlMs` are non-secret hints for cookie renewal; no token is embedded.
   const SERVER_CONFIG = window.CLOCK_CONFIG || {};
 
   const params = new URLSearchParams(location.search);
@@ -815,6 +816,13 @@
   function clockUrl(subPath) {
     return new URL(CLOCK_BASE + subPath, location.origin);
   }
+
+  // Auth is cookie-based: the server mints a short-lived HttpOnly cookie after
+  // verifying the configured Bearer token. The page never receives or embeds
+  // that token; same-origin fetch/EventSource send the cookie automatically.
+  const AUTH_ENABLED = SERVER_CONFIG.auth === true;
+  const SESSION_TTL_MS = Number(SERVER_CONFIG.sessionTtlMs) || 300_000;
+  const SESSION_RENEW_MS = Math.max(10_000, Math.min(60_000, Math.floor(SESSION_TTL_MS / 3)));
 
   const CFG = {
     // Display unit: URL param > localStorage > server config > default mgdl
@@ -1086,8 +1094,11 @@
 
   // Seed from the clock/history endpoint (best-effort, non-blocking). The
   // server returns an array of { ts, mgdl } points (oldest first).
-  fetch(clockUrl('clock/history'))
-    .then(r => r.ok ? r.json() : null)
+  fetch(clockUrl('clock/history'), { credentials: 'same-origin', cache: 'no-store' })
+    .then(r => {
+      if (r.status === 401) { showExpired(); return null; }
+      return r.ok ? r.json() : null;
+    })
     .then(data => {
       if (!Array.isArray(data)) return;
       data.forEach(pt => {
@@ -1198,13 +1209,15 @@
   }
 
   // -------------------------------------------------------------------------
-  // SSE connection with automatic reconnect
+  // SSE connection with automatic reconnect and Clock View session renewal
   // -------------------------------------------------------------------------
 
-  let evtSource     = null;
-  let reconnectMs   = 2_000;
-  let reconnectTid  = null;
-  let pendingTimer  = null; // e-ink debounce
+  let evtSource      = null;
+  let reconnectMs    = 2_000;
+  let reconnectTid   = null;
+  let renewTid       = null;
+  let authExpired    = false;
+  let pendingTimer   = null; // e-ink debounce
   let pendingPayload = null;
 
   function showOverlay(text) {
@@ -1217,7 +1230,49 @@
     document.getElementById('state-overlay').classList.remove('visible');
   }
 
+  // Explicit terminal state for an expired/invalid Clock View session: stop
+  // the SSE reconnect loop and renewal timer instead of retrying forever.
+  function showExpired() {
+    if (authExpired) return;
+    authExpired = true;
+    if (evtSource) {
+      evtSource.close();
+      evtSource = null;
+    }
+    if (reconnectTid) {
+      clearTimeout(reconnectTid);
+      reconnectTid = null;
+    }
+    if (renewTid) {
+      clearInterval(renewTid);
+      renewTid = null;
+    }
+    showOverlay('Session expired — reload or reopen the Clock View link');
+  }
+
+  // Renew the HttpOnly session cookie while the display stays open. Returns
+  // true on renewal (2xx), false only when the server says 401 (expired), and
+  // null on transient network or non-401 HTTP errors (e.g. 502/503 from a
+  // restarting upstream or proxy) so the caller can keep retrying.
+  async function renewSession() {
+    if (!AUTH_ENABLED || authExpired) return null;
+    try {
+      const r = await fetch(clockUrl('clock/session'), {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (r.status === 401) {
+        showExpired();
+        return false;
+      }
+      return r.ok ? true : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function connectSSE() {
+    if (authExpired) return;
     if (evtSource) {
       evtSource.close();
       evtSource = null;
@@ -1256,10 +1311,18 @@
       reconnectMs = 2_000;
     });
 
-    es.onerror = () => {
+    es.onerror = async () => {
       es.close();
-      evtSource = null;
+      if (evtSource === es) evtSource = null;
+      if (authExpired) return;
+      // Distinguish an expired session (401 from renewal) from a transient
+      // network/proxy error. Only transient errors reconnect.
+      if (AUTH_ENABLED) {
+        const renewed = await renewSession();
+        if (renewed === false || authExpired) return;
+      }
       showOverlay('Reconnecting');
+      if (reconnectTid) clearTimeout(reconnectTid);
       reconnectTid = setTimeout(() => {
         reconnectMs = Math.min(reconnectMs * 1.5, 30_000);
         connectSSE();
@@ -1274,7 +1337,14 @@
     // Best-effort initial state fetch (avoids blank display until first SSE
     // event). Normalises the server snapshot shape to the internal reading.
     try {
-      const r = await fetch(clockUrl('clock/state'));
+      const r = await fetch(clockUrl('clock/state'), {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (r.status === 401) {
+        showExpired();
+        return;
+      }
       if (r.ok) {
         const data = normalizeReading(await r.json());
         if (data) {
@@ -1284,6 +1354,10 @@
       }
     } catch (_) {}
 
+    if (authExpired) return;
+    if (AUTH_ENABLED) {
+      renewTid = setInterval(renewSession, SESSION_RENEW_MS);
+    }
     connectSSE();
   })();
 

@@ -18,12 +18,17 @@
 # enabled = true
 # Address the HTTP API listens on. Ignored when enabled = false.
 bind = "0.0.0.0:8080"
-# Optional: when set, /glucose/* and the Clock View data endpoints
-# (/clock/state, /clock/history, /clock/events) require
-# `Authorization: Bearer <token>` where the token equals the value of
-# GLUCO_HUB__HTTP__BEARER_TOKEN. /healthz, /metrics, and the Clock View
-# HTML shell (/clock, /) stay public regardless. Ignored (with a
-# startup warning) when enabled = false.
+# Optional: when set, /metrics, /glucose/*, and the Clock View data
+# endpoints (/clock/state, /clock/history, /clock/events) require auth.
+# /metrics and /glucose/* need `Authorization: Bearer <token>` where the
+# token equals GLUCO_HUB__HTTP__BEARER_TOKEN. Clock View data endpoints
+# accept that header OR a short-lived HttpOnly cookie (Path=/, Max-Age=300,
+# SameSite=Strict, Secure behind TLS/forwarded HTTPS) minted by
+# `/clock/session?token=<token>` (one-time exchange, redirects to /clock) or
+# by `/clock` when the Bearer header is present. The cookie cannot access
+# /glucose/* or /metrics, and the bearer is never embedded in HTML/JS/data
+# URLs. /healthz and the Clock View HTML shell (/clock, /) stay public.
+# Ignored (with a startup warning) when enabled = false.
 # (set GLUCO_HUB__HTTP__BEARER_TOKEN=<secret> in the environment to enable)
 
 [poller]
