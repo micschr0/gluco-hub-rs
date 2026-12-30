@@ -26,6 +26,8 @@ const DEFAULT_CONFIG = {
   pollMs: 60000,
   eink: false,
   dark: null,
+  auth: false,
+  sessionTtlMs: 300000,
 };
 
 function buildConfigScript(overrides = {}) {
@@ -33,7 +35,8 @@ function buildConfigScript(overrides = {}) {
   const unit = JSON.stringify(cfg.unit);
   const dark = cfg.dark === null ? 'null' : cfg.dark;
   const eink = cfg.eink ? 'true' : 'false';
-  return `<script>window.CLOCK_CONFIG = {unit:${unit},lo:${cfg.lo},hi:${cfg.hi},patientLabel:null,pollMs:${cfg.pollMs},eink:${eink},dark:${dark}};</script>`;
+  const auth = cfg.auth ? 'true' : 'false';
+  return `<script>window.CLOCK_CONFIG = {unit:${unit},lo:${cfg.lo},hi:${cfg.hi},patientLabel:null,pollMs:${cfg.pollMs},eink:${eink},dark:${dark},auth:${auth},sessionTtlMs:${cfg.sessionTtlMs}};</script>`;
 }
 
 function serveClockHtml(res, overrides = {}) {

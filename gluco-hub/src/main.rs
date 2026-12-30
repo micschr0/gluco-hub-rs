@@ -277,6 +277,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         clock_history: clock_history.clone(),
         mqtt_connected: mqtt_connected_state,
         dlq_depth: dlq_depth_state,
+        clock_sessions: api::new_clock_sessions(),
     };
     info!(sink_count = sinks.len(), "sinks configured");
     if sinks.is_empty() && !cfg.http.enabled {

@@ -29,22 +29,54 @@ for use without a compiled binary.
 | `/healthz`        | GET    | public          | `{"status":"ok","version":"…"}`              |
 | `/metrics`        | GET    | optional Bearer | Operational Prometheus metrics (v0.0.4) |
 | `/glucose/latest` | GET    | optional Bearer | latest cached reading or `503` + `API001`    |
+| `/clock/state`, `/clock/history`, `/clock/events` | GET | optional Bearer or Clock View cookie | Clock View JSON snapshot / history / SSE stream |
+| `/clock/session`  | GET    | optional Bearer (header or one-time `?token=`) or Clock View cookie | mints/renews the Clock View cookie; `303` to `../clock` on exchange, `204` on renewal |
+| `/clock`, `/`     | GET    | public          | Clock View HTML shell; mints a cookie when the Bearer header is present |
 
-Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires Bearer auth on `/metrics`, `/glucose/*`, and the Clock View data routes. `/healthz` remains public.
+Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires auth on `/metrics`, `/glucose/*`, and the Clock View data routes. `/healthz` remains public. The Clock View HTML shell stays public because Home Assistant Ingress cannot attach an `Authorization` header to page navigation; it embeds display config only, never a reading or the configured bearer token.
 
 With multiple configured sources, the lexicographically first source name
 supplies the HTTP reading, Clock View and poll status. Outputs to sinks still
 follow their configured routing. Each poller updates `<state.dir>/.alive.<source>`.
 
-### Clock View behind an authenticated reverse proxy
+### Clock View authentication (Bearer token + short-lived cookie)
 
-The Clock uses same-origin HTTP requests and an EventSource stream. Browsers do
-not let EventSource set a custom Bearer header. Keep the upstream Bearer token
-server-side: the reverse proxy must authenticate the browser first, then replace
+The Clock uses same-origin HTTP requests and an EventSource stream. Browsers
+cannot attach a custom `Authorization` header to EventSource, so Clock View
+uses a short-lived session cookie scoped to `/clock/state`, `/clock/history`,
+and `/clock/events`. The configured Bearer token stays server-side and is
+never embedded in the HTML, JS, or data URLs.
+
+**Direct browser use.** Open the one-time exchange URL once:
+
+```text
+https://gluco.example/clock/session?token=<configured-bearer>
+```
+
+The server verifies the token in constant time, sets `gluco_clock` with
+`HttpOnly; SameSite=Strict; Path=/; Max-Age=300` (plus `Secure` when the
+request is HTTPS or carries `X-Forwarded-Proto: https` / `Forwarded: proto=https`),
+and redirects `303` to the sibling `../clock` page with `Cache-Control:
+no-store` and `Referrer-Policy: no-referrer`. The relative redirect preserves
+Home Assistant Ingress path prefixes, and `Path=/` makes the cookie usable
+under any ingress prefix. The page then loads its state/history/events with
+the cookie; the cookie is rejected on `/glucose/*` and `/metrics`. Long-lived
+displays renew the cookie automatically while open; if renewal returns `401`
+the page stops reconnecting and shows an explicit "Session expired" overlay
+until reloaded and re-authenticated.
+
+The exchange request carries the bearer in its query string. gluco-hub's
+request tracing logs only the path (never the query), and the redirect uses
+`Referrer-Policy: no-referrer`. If your reverse proxy writes access logs with
+full request URIs, either omit the query for `/clock/session` or use the
+reverse-proxy header flow below. Never put the token in the `/clock` display
+URL, HTML, JS, or client configuration.
+
+**Reverse proxy with upstream header injection.** Keep the upstream Bearer
+token server-side: authenticate the browser at the proxy first, then inject
 the upstream `Authorization` header on each proxied request. Bind gluco-hub to
-loopback or a private network that only the proxy can reach.
-
-For example, on a dedicated HTTPS nginx virtual host:
+loopback or a private network that only the proxy can reach. For example, on a
+dedicated HTTPS nginx virtual host:
 
 ```nginx
 location / {
@@ -54,15 +86,19 @@ location / {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_buffering off;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
 In the protected include, configure `proxy_set_header Authorization "Bearer …";`
 with the same secret used by gluco-hub. Keep that file out of Git and logs.
-Visit `/clock` and authenticate at the proxy. The page, its data requests,
-and its stream must remain on the same origin. Do not put a token in the URL or
-client configuration. For deployments already using an authenticated ingress,
-configure the same upstream-header injection after the ingress authentication.
+Visit `/clock` and authenticate at the proxy; the HTML response mints/renews
+the cookie, and the page's data requests and stream authenticate with it. The
+page, its data requests, and its stream must remain on the same origin. For
+deployments already using an authenticated ingress, configure the same
+upstream-header injection after the ingress authentication (or use the
+one-time `/clock/session` exchange if the ingress can preserve a same-origin
+redirect).
 
 ---
 
