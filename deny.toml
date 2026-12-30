@@ -10,25 +10,24 @@ targets = []
 [advisories]
 version = 2
 yanked = "deny"
-# Reviewed 2026-11-07 against the locked graph and upstream source.
+# Reviewed 2026-12-30 against the locked graph and upstream source.
 # Evidence, feature matrix and removal criteria: docs/security/tls-advisories.md.
 # Keep individual advisory IDs; do not suppress a whole advisory category.
 # rumqttc 0.25.1 directly depends on WebPKI 0.102.8 ONLY for tls::Error::WebPki.
-# Actual TLS verification uses tokio-rustls 0.26.6 / rustls 0.23.46 /
-# WebPKI 0.103.16. The bans rule below prevents an old verifier via another parent.
+# Actual TLS verification uses tokio-rustls 0.26.6 / rustls 0.23.49 /
+# WebPKI 0.103.17. The bans rule below prevents an old verifier via another parent.
 # Reassess on every rumqttc/TLS upgrade; no broker-pinning assumption is made.
 ignore = [
     # Operator mTLS PEM is now parsed directly by rustls-pki-types (#127).
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 remains transitive through rumqttc's Simple TLS configuration, which gluco-hub does not use; temporary maintenance exception pending rumqttc cleanup" },
-    { id = "RUSTSEC-2026-0049", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; CRL verification uses no code from it; active rustls uses patched 0.103.16" },
-    { id = "RUSTSEC-2026-0098", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; URI name constraints are processed by patched 0.103.16, not waived based on DNS-only usage" },
-    { id = "RUSTSEC-2026-0099", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; active certificate verification uses patched 0.103.16, not broker pinning" },
-    { id = "RUSTSEC-2026-0104", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; no CRL parser from it is called; active rustls uses patched 0.103.16" },
-    { id = "RUSTSEC-2026-0382", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; actual TLS verification uses 0.103.16 with the distrusted-intermediate fix" },
-    # Separate dev-only maintenance exceptions, not vulnerability waivers.
+    { id = "RUSTSEC-2026-0049", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; CRL verification uses no code from it; active rustls uses patched 0.103.17" },
+    { id = "RUSTSEC-2026-0098", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; URI name constraints are processed by patched 0.103.17, not waived based on DNS-only usage" },
+    { id = "RUSTSEC-2026-0099", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; active certificate verification uses patched 0.103.17, not broker pinning" },
+    { id = "RUSTSEC-2026-0104", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; no CRL parser from it is called; active rustls uses patched 0.103.17" },
+    { id = "RUSTSEC-2026-0382", reason = "WebPKI 0.102.8 is only rumqttc 0.25.1's error type; actual TLS verification uses 0.103.17 with the distrusted-intermediate fix" },
+    # Separate dev-only maintenance exception, not a vulnerability waiver.
     # Reassess when testcontainers/compose dependencies change; never accept
-    # untrusted archives or compose files on the strength of these exceptions.
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is testcontainers archive support, dev/test only; no patched release; temporary exception pending upstream replacement" },
+    # untrusted compose files on the strength of this exception.
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11 via serde_yaml/docker-compose-types/testcontainers parses the repository's Nightscout test fixture, dev/test only; no patched release; pending upstream replacement" },
 ]
 
@@ -67,10 +66,10 @@ allow-wildcard-paths = true
 # Per CLAUDE.md: rustls only, no OpenSSL anywhere in the tree.
 # Adding any of these to a Cargo.toml fails this check loudly.
 deny = [
-    # Advisory ignores are global IDs in cargo-deny 0.20.2. Restrict vulnerable
+    # Advisory ignores are global IDs in cargo-deny 0.22.3. Restrict vulnerable
     # stable WebPKI versions to rumqttc's reviewed error-type dependency so a
     # downgrade of rustls's active verifier still fails `cargo deny check`.
-    { name = "rustls-webpki", version = "<0.103.16", wrappers = ["rumqttc"], reason = "only rumqttc's unused WebPki error variant may retain the old crate; active TLS verification must be patched" },
+    { name = "rustls-webpki", version = "<0.103.17", wrappers = ["rumqttc"], reason = "only rumqttc's unused WebPki error variant may retain the old crate; active TLS verification must be patched" },
     { name = "openssl" },
     { name = "openssl-sys" },
     { name = "native-tls" },

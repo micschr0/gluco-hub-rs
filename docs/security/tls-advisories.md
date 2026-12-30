@@ -1,26 +1,27 @@
 # TLS advisory assessment
 
-Reviewed 2026-11-08 for issue #128, using `Cargo.lock` from base `428b919`,
-Cargo 1.98.1, cargo-deny 0.20.2 and RustSec database commit
-`309392b18f6b17022f82c701f300433126901068`. No dependency upgrade or client
+Reviewed 2026-12-30 (initial assessment 2026-11-08 for issue #128), using
+`Cargo.lock` from base `cad3cf1dfe773081fe3274824ba672cafb6d262e`, Rust/Cargo
+1.101.0, cargo-deny 0.22.3 and RustSec database commit
+`3231c6234257742c4c9db43aa07cf9eaad7f9279`. No dependency upgrade or client
 migration is needed for the active verifier in this lockfile.
 
 ## Resolved paths and actual use
 
 | Feature selection | Production TLS dependencies |
 |---|---|
-| `--no-default-features` | HTTP dependencies include rustls 0.23.46 and WebPKI 0.103.16; no rumqttc or WebPKI 0.102.8 |
+| `--no-default-features` | HTTP dependencies include rustls 0.23.49 and WebPKI 0.103.17; no rumqttc or WebPKI 0.102.8 |
 | default (`source-llu sink-nightscout`) | Same patched verifier; reqwest handles LLU/Nightscout HTTPS |
-| `--no-default-features --features sink-mqtt` | Adds rumqttc 0.25.1; tokio-rustls 0.26.6 uses the same rustls 0.23.46 / WebPKI 0.103.16 |
-| `--all-features` | Same TLS versions; dev edges additionally bring testcontainers 0.27.3 and its dependencies |
+| `--no-default-features --features sink-mqtt` | Adds rumqttc 0.25.1; tokio-rustls 0.26.6 uses the same rustls 0.23.49 / WebPKI 0.103.17 |
+| `--all-features` | Same TLS versions; dev edges additionally bring testcontainers 0.29.2 and its dependencies |
 
 rumqttc also **directly** depends on WebPKI 0.102.8. It is not pulled in by
-rustls 0.23.46. Inspecting the published
+rustls 0.23.49. Inspecting the published
 [rumqttc 0.25.1 TLS source](https://docs.rs/crate/rumqttc/0.25.1/source/src/tls.rs)
 finds its sole `webpki::` reference in `Error::WebPki(#[from] webpki::Error)`.
 Neither certificate verification nor CRL parsing calls that old crate.
 `tls_connect` delegates to tokio-rustls's `TlsConnector`; the rustls verifier
-uses WebPKI 0.103.16.
+uses WebPKI 0.103.17.
 
 In `gluco-hub/src/sinks/mqtt/sink.rs`, `build_client` uses
 `TlsConfiguration::default()` without mTLS and a custom `ClientConfig` with
@@ -32,7 +33,7 @@ it does not change what Cargo resolves for the enabled MQTT feature.
 ## Five WebPKI advisories
 
 All five match the retained 0.102.8 package, but none executes through that
-package in rumqttc 0.25.1. The active 0.103.16 verifier is patched for all five.
+package in rumqttc 0.25.1. The active 0.103.17 verifier is patched for all five.
 The `deny.toml` exceptions rely on this source-level distinction, not a claim
 that outbound connections, trusted operators or DNS names eliminate exposure.
 
@@ -44,7 +45,7 @@ that outbound connections, trusted operators or DNS names eliminate exposure.
 | [RUSTSEC-2026-0104](https://rustsec.org/advisories/RUSTSEC-2026-0104.html) | 0.103.13 | CRL parsing panic precedes signature validation; no CRLs are configured, and the active library is patched |
 | [RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html) | 0.103.16 | Distrusted intermediate keys can affect ordinary certificate verification; the active library contains the rejection fix |
 
-The `bans.deny` rule rejects WebPKI below 0.103.16 when any direct parent
+The `bans.deny` rule rejects WebPKI below 0.103.17 when any direct parent
 other than rumqttc depends on it. This prevents the advisory-ID exceptions
 from hiding a downgrade of the active rustls verifier. It does not prove
 rumqttc's future source remains unchanged: review that source on every update.
@@ -60,39 +61,39 @@ updates its direct dependency. Reassess if TLS configuration or CRL use changes.
   of our TLS paths use `TlsConfiguration::Rustls`. Remove the maintenance
   exception when rumqttc drops the dependency.
 - [RUSTSEC-2026-0440](https://rustsec.org/advisories/RUSTSEC-2026-0440.html):
-  astral-tokio-tar 0.6.4 comes from testcontainers 0.28.0. It implements
-  container archive copying.
-  Our Mosquitto fixture bind-mounts its configuration; no explicit archive-copy
-  call was found in our tests. The crate is still compiled for tests, absent
-  from the production dependency graph and
-  has no maintained patched release. Retain a specific maintenance exception
-  until testcontainers replaces it; do not treat container archive input as safe.
+  testcontainers 0.29.2 no longer resolves astral-tokio-tar, so the crate is
+  absent from `Cargo.lock` and the exception was removed from `deny.toml` on
+  2026-12-30. Reintroduce a reviewed exception only if a future dependency
+  re-adds it; do not treat container archive input as safe.
 - [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449.html):
   unsafe-libyaml 0.2.11 comes through serde_yaml 0.9.34+deprecated and
-  docker-compose-types 0.24.0, enabled by testcontainers' `docker-compose`
-  feature. Nightscout tests parse the checked-in compose fixture. It is
-  reachable in tests, absent from production, and has no patched release.
-  Retain a separate maintenance exception until the compose parser is replaced.
+  docker-compose-types 0.24.0, enabled by testcontainers 0.29.2's
+  `docker-compose` feature. Nightscout tests parse the checked-in compose
+  fixture. It is reachable in tests, absent from production, and has no patched
+  release. Retain a separate maintenance exception until the compose parser is
+  replaced.
 
 Dev dependencies are resolved for ordinary `cargo test` even when the
 `integration-tests` code is disabled. That feature gates container execution,
 not dependency resolution. They also enable rustls's ring provider alongside
 production's AWS-LC; the isolated TLS tests explicitly select AWS-LC.
 No category-wide advisory suppression is used.
-Reassess both test exceptions on testcontainers/compose changes or any new
-runtime use; remove them when those packages leave the graph. Their risks remain
-accepted maintenance debt, subject to the security-label human merge gate.
+Reassess the unsafe-libyaml test exception on testcontainers/compose changes or
+any new runtime use; remove it when those packages leave the graph. Its risk
+remains accepted maintenance debt, subject to the security-label human merge
+gate.
 
 ## Reproduce the evidence
 
 Run from the repository root; keep `--locked` so the assessed graph cannot drift:
 
 ```sh
-cargo tree --locked --no-default-features -e normal -i rustls-webpki@0.103.16
-cargo tree --locked -e normal -i rustls-webpki@0.103.16
+cargo tree --locked --no-default-features -e normal -i rustls-webpki@0.103.17
+cargo tree --locked -e normal -i rustls-webpki@0.103.17
 cargo tree --locked --no-default-features --features sink-mqtt -e normal -i rustls-webpki@0.102.8
 cargo tree --locked --no-default-features --features sink-mqtt -e normal -i rustls-pemfile@2.2.0
-cargo tree --locked --all-features -i rustls-webpki@0.103.16
+cargo tree --locked --all-features -i rustls-webpki@0.103.17
+# Expected to report no matching package after the testcontainers 0.29.2 update:
 cargo tree --locked --all-features -i astral-tokio-tar
 cargo tree --locked --all-features -i unsafe-libyaml
 cargo tree --locked --all-features -e normal
@@ -128,7 +129,7 @@ GLUCO_HUB_TEST_DOCKER_NETWORK=gluco-test-network \
 ```
 
 This optional variable affects only the Mosquitto test fixture through
-[testcontainers 0.27.3 `ImageExt::with_network`](https://docs.rs/crate/testcontainers/0.27.3/source/src/core/image/image_ext.rs).
+[testcontainers 0.29.2 `ImageExt::with_network`](https://docs.rs/crate/testcontainers/0.29.2/source/src/core/image/image_ext.rs).
 When unset, Docker's normal network selection is unchanged. Empty/non-Unicode
 values fail explicitly. Nightscout retains its isolated Compose network.
 No production networking or image selection changes.
@@ -141,13 +142,13 @@ only name resolution in disposable containers, without replacing service
 responses or assertions. Normal CI needs neither this launcher nor the
 network override. The PR handoff records its exact command and retained log.
 
-## Verification status (2026-11-08)
+## Verification status (2026-12-30)
 
-The locked all-feature graph passes cargo-deny 0.20.2 at the RustSec revision
-above. The baseline policy fails on 2026-0382, 2026-0440 and 2024-0449; removing
-the rumqttc wrapper allowance rejects WebPKI 0.102.8. Formatting, all-feature
-Clippy and compilation pass on Rust 1.98.1. The full suite passes 240 tests (231 binary, 9 core), with no failures or
-ignored tests, using the network selection and scoped hosts launcher above.
-All six Nightscout stacks received the sibling-IP mapping without errors.
-The production/mock suite passes 222 tests; the HTTP smoke check also passes.
-Earlier interrupted runs remain failure evidence, not reused passing results.
+The locked all-feature graph passes cargo-deny 0.22.3 at the RustSec revision
+above. Removing the rumqttc wrapper allowance rejects WebPKI 0.102.8, while the
+retained exceptions still cover only the inactive rumqttc error-type edge and
+the dev/test unsafe-libyaml path. `scripts/check.sh` passes formatting, Clippy
+and the production/minimal test suites on Rust 1.101.0, and the MQTT TLS tests
+pass under `--features sink-mqtt`. The earlier 2026-11-08 container-backed run
+and runner notes remain above as historical evidence; this change updates only
+dependency policy and documentation.
