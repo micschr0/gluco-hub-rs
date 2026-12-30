@@ -51,11 +51,15 @@
 //! `inner.push` is called with at most [`DRAIN_CHUNK_SIZE`] readings per
 //! call, and the shrunk remainder is re-persisted after every successful
 //! chunk. The poll loop cancels slow pushes via a timeout (dropping this
-//! future at an `.await` point), so all disk + in-memory bookkeeping
-//! happens synchronously *between* awaits: whatever the persisted state
-//! is at any await point, no undelivered reading is lost (queued entries
-//! are on disk; batch entries are replayed via the watermark; re-pushing
-//! an already-delivered chunk is safe because sinks are idempotent).
+//! future at an `.await` point). Queue memory is updated before each
+//! storage job is dispatched; every dispatch gets a monotonic generation
+//! and applies under one lock only if it is still the newest generation.
+//! A cancelled push's in-flight operation still finishes, but a newer
+//! snapshot/delete/poison supersedes it, so stale work cannot overwrite
+//! newer on-disk state. Whatever the persisted state is at any await
+//! point, no undelivered reading is lost (queued entries are on disk;
+//! batch entries are replayed via the watermark; re-pushing an
+//! already-delivered chunk is safe because sinks are idempotent).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,10 +123,21 @@ pub struct DlqSink {
     /// status endpoint can report the current queue depth without
     /// reading metrics. `None` when wired without a status endpoint.
     shared_depth: Option<Arc<AtomicU64>>,
+    /// Monotonic generation assigned to each dispatched disk operation.
+    /// Storage jobs check it under `storage_apply` so an older operation
+    /// whose caller was cancelled cannot overwrite a newer snapshot,
+    /// delete or poison append.
+    storage_generation: Arc<AtomicU64>,
+    /// Serializes generation checks and disk applies per sink.
+    storage_apply: Arc<std::sync::Mutex<()>>,
     /// Test hook: runs inside the blocking storage task, so a test can
     /// hold storage pending and observe whether the runtime keeps going.
     #[cfg(test)]
     before_queue_update: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs after the storage job (including a stale skip)
+    /// finishes, with `storage_apply` already released.
+    #[cfg(test)]
+    after_queue_update: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DlqSink {
@@ -201,8 +216,12 @@ impl DlqSink {
                 fatal_streak: 0,
             })),
             shared_depth,
+            storage_generation: Arc::new(AtomicU64::new(0)),
+            storage_apply: Arc::new(std::sync::Mutex::new(())),
             #[cfg(test)]
             before_queue_update: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            after_queue_update: std::sync::Mutex::new(None),
         })
     }
 
@@ -219,33 +238,59 @@ impl DlqSink {
 
     /// Run one disk update on the blocking pool and wait for it.
     ///
-    /// The caller keeps the queue lock across the `.await`, so the write
-    /// that belongs to one queue snapshot can never be overtaken by a
-    /// newer one: only the lock holder starts storage work. If the
-    /// caller is cancelled while waiting, the blocking task still runs
-    /// to completion, so the file matches the in-memory queue that was
-    /// already updated before the call.
+    /// The caller keeps the queue lock across the `.await`, so in-memory
+    /// state is updated before a job is dispatched and only one caller can
+    /// dispatch at a time. Each job receives a monotonic generation and
+    /// applies its disk change under one lock only while that generation
+    /// is still current. If a caller is cancelled while waiting, a newer
+    /// snapshot, delete or poison append gets a higher generation and
+    /// supersedes the stale in-flight job.
     async fn run_storage<T, F>(&self, work: F) -> Option<T>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        let generation = self.storage_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let current_generation = Arc::clone(&self.storage_generation);
+        let apply = Arc::clone(&self.storage_apply);
+        let name = self.name;
         #[cfg(test)]
-        let work = {
-            let hook = self
-                .before_queue_update
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.take());
-            move || {
-                if let Some(hook) = hook {
-                    hook();
-                }
-                work()
+        let before_hook = self
+            .before_queue_update
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take());
+        #[cfg(test)]
+        let after_hook = self
+            .after_queue_update
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take());
+        let job = move || {
+            #[cfg(test)]
+            if let Some(hook) = before_hook {
+                hook();
             }
+            let value = {
+                let _apply_guard = apply
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if current_generation.load(Ordering::SeqCst) == generation {
+                    Some(work())
+                } else {
+                    debug!(sink = name, "dlq: skipping stale storage operation");
+                    None
+                }
+            };
+            #[cfg(test)]
+            if let Some(hook) = after_hook {
+                hook();
+            }
+            value
         };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(value) => Some(value),
+        match tokio::task::spawn_blocking(job).await {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => None,
             Err(error) => {
                 warn!(
                     sink = self.name,
@@ -724,6 +769,23 @@ mod tests {
         (storage_started, resume)
     }
 
+    /// Like `pause_next_queue_update`, plus a receiver that fires after
+    /// the held storage job has finished its check/apply work.
+    fn pause_next_queue_update_with_completion(
+        dlq: &mut DlqSink,
+    ) -> (
+        tokio::sync::oneshot::Receiver<bool>,
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (storage_started, resume) = pause_next_queue_update(dlq);
+        let (finished, completion) = tokio::sync::oneshot::channel();
+        *dlq.after_queue_update.get_mut().unwrap() = Some(Box::new(move || {
+            let _ = finished.send(());
+        }));
+        (storage_started, resume, completion)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn pending_persistence_leaves_the_runtime_free() {
         let dir = TempDir::new().unwrap();
@@ -743,6 +805,101 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_older_persist_cannot_overwrite_newer_queue() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("race", vec![retryable_err(), retryable_err()]);
+        let mut dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        let (mut storage_started, resume, old_finished) =
+            pause_next_queue_update_with_completion(&mut dlq);
+
+        let first_batch = [reading_at(100)];
+        let mut first = Box::pin(dlq.push(&first_batch));
+        let off_runtime = tokio::select! {
+            started = &mut storage_started => started.unwrap(),
+            result = first.as_mut() => {
+                panic!("first push finished before persistence: {result:?}")
+            }
+        };
+        assert!(off_runtime, "DLQ storage must run off the async runtime");
+        drop(first);
+
+        // The newer push must finish while the older canceled storage job
+        // is still held pending. On the pre-fix spawn_blocking code both
+        // jobs run concurrently and releasing the stale job later
+        // overwrites this snapshot.
+        assert!(matches!(
+            dlq.push(&[reading_at(200)]).await,
+            Err(CoreError::Sink { .. })
+        ));
+        let path = dir.path().join("dlq/race.jsonl");
+        let timestamps = |path: &std::path::Path| -> Vec<i64> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<DlqEntry>(line)
+                        .unwrap()
+                        .reading
+                        .timestamp
+                        .unix_seconds()
+                })
+                .collect()
+        };
+        assert_eq!(timestamps(&path), [100, 200]);
+
+        resume.send(()).unwrap();
+        old_finished.await.unwrap();
+
+        assert_eq!(dlq.current_size().await, 2);
+        assert_eq!(
+            timestamps(&path),
+            [100, 200],
+            "stale persist must not overwrite newer snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_older_persist_cannot_resurrect_deleted_queue() {
+        let dir = TempDir::new().unwrap();
+        // First call fails (seeds the queue), second succeeds and drains it.
+        let inner = ScriptedSink::new("race_del", vec![Ok(()), retryable_err()]);
+        let mut dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        let (mut storage_started, resume, old_finished) =
+            pause_next_queue_update_with_completion(&mut dlq);
+
+        let first_batch = [reading_at(100)];
+        let mut first = Box::pin(dlq.push(&first_batch));
+        let off_runtime = tokio::select! {
+            started = &mut storage_started => started.unwrap(),
+            result = first.as_mut() => {
+                panic!("first push finished before persistence: {result:?}")
+            }
+        };
+        assert!(off_runtime, "DLQ storage must run off the async runtime");
+        drop(first);
+
+        // The newer push completes its delete while the older canceled
+        // persist is still held pending. On the pre-fix spawn_blocking
+        // code releasing the stale job later resurrects the file.
+        dlq.push(&[]).await.unwrap();
+
+        let path = dir.path().join("dlq/race_del.jsonl");
+        assert!(
+            !path.exists(),
+            "delete must win while stale persist is held"
+        );
+
+        resume.send(()).unwrap();
+        old_finished.await.unwrap();
+
+        assert_eq!(dlq.current_size().await, 0);
+        assert!(
+            !path.exists(),
+            "stale persist must not resurrect deleted queue"
+        );
     }
 
     #[tokio::test]
@@ -952,6 +1109,94 @@ mod tests {
             3,
             "drained queue went to inner sink"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_depth_tracks_failure_enqueue_and_drain() {
+        let dir = TempDir::new().unwrap();
+        let depth = Arc::new(AtomicU64::new(0));
+        let inner = ScriptedSink::new("depth", vec![Ok(()), retryable_err()]);
+        let dlq = DlqSink::open_with_shared_depth(
+            inner,
+            dir.path(),
+            1000,
+            Some(Arc::clone(&depth)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+
+        assert!(dlq.push(&[reading_at(100), reading_at(200)]).await.is_err());
+        assert_eq!(dlq.current_size().await, 2);
+        assert_eq!(depth.load(Ordering::Relaxed), 2);
+
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_depth_counts_loaded_entries_on_open() {
+        let dir = TempDir::new().unwrap();
+        let seed = ScriptedSink::new("loaded", vec![retryable_err()]);
+        {
+            let dlq = DlqSink::open(seed, dir.path(), 1000).unwrap();
+            assert!(
+                dlq.push(&[reading_at(100), reading_at(200), reading_at(300)])
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Start with another sink's depth already in the shared counter.
+        let depth = Arc::new(AtomicU64::new(5));
+        let inner = ScriptedSink::new("loaded", vec![Ok(())]);
+        let dlq = DlqSink::open_with_shared_depth(
+            inner,
+            dir.path(),
+            1000,
+            Some(Arc::clone(&depth)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(dlq.current_size().await, 3);
+        assert_eq!(depth.load(Ordering::Relaxed), 8);
+
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert_eq!(depth.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn shared_depth_tracks_cap_eviction() {
+        let dir = TempDir::new().unwrap();
+        let depth = Arc::new(AtomicU64::new(0));
+        let inner = ScriptedSink::new("capdepth", vec![retryable_err(), retryable_err()]);
+        let dlq =
+            DlqSink::open_with_shared_depth(inner, dir.path(), 3, Some(Arc::clone(&depth)), None)
+                .unwrap();
+
+        assert!(
+            dlq.push(&[
+                reading_at(100),
+                reading_at(200),
+                reading_at(300),
+                reading_at(400),
+                reading_at(500),
+            ])
+            .await
+            .is_err()
+        );
+        assert_eq!(dlq.current_size().await, 3);
+        assert_eq!(depth.load(Ordering::Relaxed), 3);
+
+        // Evicting an existing oldest entry while adding a newer one keeps
+        // the net depth unchanged.
+        assert!(dlq.push(&[reading_at(600)]).await.is_err());
+        assert_eq!(dlq.current_size().await, 3);
+        assert_eq!(depth.load(Ordering::Relaxed), 3);
+        let contents = std::fs::read_to_string(dir.path().join("dlq/capdepth.jsonl")).unwrap();
+        assert_eq!(contents.lines().count(), 3);
     }
 
     #[test]
