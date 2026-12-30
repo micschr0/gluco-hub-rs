@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer,
     pem::{Error as PemError, PemObject as _},
@@ -434,12 +434,17 @@ fn build_client(
                 })?;
             }
 
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| MqttError::ClientCert {
-                    message: format!("build TLS client config: {e}"),
-                })?;
+            let config =
+                ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| MqttError::ClientCert {
+                        message: format!("build TLS client config: {e}"),
+                    })?
+                    .with_root_certificates(root_store)
+                    .with_client_auth_cert(certs, key)
+                    .map_err(|e| MqttError::ClientCert {
+                        message: format!("build TLS client config: {e}"),
+                    })?;
 
             rumqttc::TlsConfiguration::from(config)
         } else {
@@ -1124,13 +1129,17 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
         init_tls_test_provider();
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from_pem_slice(TLS_CERT).unwrap()],
-                PrivateKeyDer::from_pem_slice(TLS_KEY).unwrap(),
-            )
-            .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(TLS_CERT).unwrap()],
+            PrivateKeyDer::from_pem_slice(TLS_KEY).unwrap(),
+        )
+        .unwrap();
         let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = cfg(listener.local_addr().unwrap().port(), "tls-test", 0);
