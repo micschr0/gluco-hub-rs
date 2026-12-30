@@ -10,10 +10,11 @@ branch was removed on 2026-06-07; validation runbooks use the `:main` image chan
 
 `cargo release` manages versions using [release.toml](../../release.toml) and
 the release metadata in [gluco-hub/Cargo.toml](../../gluco-hub/Cargo.toml).
-CalVer uses `YYYY.0M0D.PATCH`: major is the year, minor is `month * 100 + day`,
+CalVer uses `YYYY.MDD.PATCH`: major is the year, minor is the UTC month
+without a leading zero followed by the two-digit day (`month * 100 + day`),
 and patch identifies same-day releases. For example, 2026-05-11 becomes
-`2026.511.0`. Tags omit the `v` prefix. Pre-releases use `-rc.N`, `-beta.N`,
-or `-alpha.N`.
+`2026.511.0` and 2026-12-30 becomes `2026.1230.0`. Tags omit the `v` prefix.
+Pre-releases use `-rc.N`, `-beta.N`, or `-alpha.N`.
 
 The workspace version and both member-package versions in `Cargo.lock` must
 match. Let `cargo release` update them together and promote the
