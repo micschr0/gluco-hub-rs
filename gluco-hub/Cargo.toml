@@ -72,7 +72,7 @@ rustls-pki-types = { version = "1.16", default-features = false, features = ["st
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Only compile the Docker test harness with `integration-tests`.
-testcontainers = { version = "0.28", features = ["docker-compose"], optional = true }
+testcontainers = { version = "0.29", features = ["docker-compose"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
