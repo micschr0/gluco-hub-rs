@@ -96,7 +96,8 @@ tasks:
     desc: Build container image (gluco-hub:dev)
     cmd: docker build -t gluco-hub:dev .
 
-  # CalVer release workflow (YYYY.0M0D.PATCH, e.g. 2026.510.0 = 2026-05-10).
+  # CalVer release workflow (YYYY.MDD.PATCH from date -u +%Y.%-m%d.0,
+  # e.g. 2026.510.0 = 2026-05-10, 2026.1230.0 = 2026-12-30).
   # Version is derived from UTC date; PATCH bumps cover same-day re-releases.
 
   release:dry:
@@ -109,7 +110,7 @@ tasks:
       - cargo release "{{.VERSION}}"
 
   release:
-    desc: "Cut today's CalVer release (UTC date → YYYY.0M0D.0, commits + tags + pushes)"
+    desc: "Cut today's CalVer release (UTC date → YYYY.MDD.0, commits + tags + pushes)"
     vars:
       VERSION:
         sh: date -u +%Y.%-m%d.0

@@ -216,22 +216,22 @@ Requires `--features sink-mqtt` and a `[sink.mqtt]` config block.
 
 ## Container
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every release tag and every push to `main`. Versions use [CalVer-on-SemVer](./CHANGELOG.md) (`YYYY.MMDD.PATCH`, e.g. `2026.510.0`). Tags split into these stability tiers:
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every release tag and every push to `main`. Versions use [CalVer-on-SemVer](./CHANGELOG.md) (`YYYY.MDD.PATCH`, month unpadded and day zero-padded, e.g. `2026.510.0` for 2026-05-10 and `2026.1230.0` for 2026-12-30). Tags split into these stability tiers:
 
 | Tag                   | Mover                                  | Stability                                | Use case                       |
 | --------------------- | -------------------------------------- | ---------------------------------------- | ------------------------------ |
 | `:main`               | every push to `main`                   | stabilising — main is release-cut source | dev tracking after V3 lands    |
 | `:testing`            | latest pre-release tag                 | RC / beta / alpha — pre-validation only  | beta channel                   |
 | `:sha-<short>`        | immutable                              | snapshot of one commit                   | reproducible pinning           |
-| `:YYYY.MMDD.PATCH-rc.N` | immutable                            | release candidate                        | pre-release tests              |
-| `:YYYY.MMDD.PATCH`    | immutable                              | a specific final release                 | production pin                 |
-| `:YYYY.MMDD`          | rolls forward to latest `PATCH` of that day | day-level rolling                   | auto-patch within a day        |
+| `:YYYY.MDD.PATCH-rc.N` | immutable                            | release candidate                        | pre-release tests              |
+| `:YYYY.MDD.PATCH`     | immutable                              | a specific final release                 | production pin                 |
+| `:YYYY.MDD`           | rolls forward to latest `PATCH` of that day | day-level rolling                   | auto-patch within a day        |
 | `:YYYY`               | rolls forward to latest release in year     | year-level rolling                  | "current year" tracking        |
 | `:latest`             | rolls forward, finals only             | highest final release (excludes `-rc`)   | "always current" convenience   |
 | `:stable`             | rolls forward, finals only             | semantic alias of `:latest`              | "always stable" convenience    |
 
 > [!WARNING]
-> This project is in **beta**. Every release is a dated snapshot — breaking changes can land on any release while the config schema, HTTP API, and MQTT wire format stabilise. For predictable upgrades, pin to an immutable tag (`:YYYY.MMDD.PATCH` or `:sha-<short>`). `:latest` / `:stable` track the most recent final release but their underlying digests move.
+> This project is in **beta**. Every release is a dated snapshot — breaking changes can land on any release while the config schema, HTTP API, and MQTT wire format stabilise. For predictable upgrades, pin to an immutable tag (`:YYYY.MDD.PATCH` or `:sha-<short>`). `:latest` / `:stable` track the most recent final release but their underlying digests move.
 
 No config file required — everything via env vars:
 

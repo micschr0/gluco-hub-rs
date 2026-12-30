@@ -22,7 +22,7 @@ File any unticked item as an issue before the merge / release.
 - [ ] `docker pull ghcr.io/micschr0/gluco-hub:main`
 - [ ] Container has the right version stamp:
       `docker run --rm ghcr.io/micschr0/gluco-hub:main --version`
-      → expected: `gluco-hub <YYYY.MMDD.PATCH>` matching `Cargo.toml`.
+      → expected: `gluco-hub <YYYY.MDD.PATCH>` matching `Cargo.toml`.
 - [ ] Persistent volume mounted at the configured `[state] dir` (DLQ
       survives container recreation).
 
