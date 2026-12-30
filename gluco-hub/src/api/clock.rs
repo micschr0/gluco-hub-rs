@@ -30,6 +30,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use super::AppState;
+use super::auth;
 
 /// Maximum number of readings retained for the Clock View sparkline.
 ///
@@ -197,6 +198,14 @@ pub struct ClockQuery {
     dark: Option<String>,
 }
 
+/// Query parameters accepted by the Clock View session exchange endpoint.
+/// Deliberately not `Debug` so the one-time `token` value cannot be logged
+/// accidentally.
+#[derive(Deserialize, Default)]
+pub struct ClockSessionQuery {
+    token: Option<String>,
+}
+
 /// Returns true when a query flag is set to a truthy token (`1`, `true`, `yes`,
 /// or simply present without a value).
 fn flag_truthy(v: &Option<String>) -> bool {
@@ -256,7 +265,18 @@ fn validate_glucose_param(value: f64, name: &str) -> Result<f64, String> {
 /// `GET /clock` — serve the HTML page with `window.CLOCK_CONFIG` injected just
 /// before `</head>`. The config is derived from the query params plus the
 /// current poll interval from the status watch channel.
-pub async fn clock_html(State(state): State<AppState>, Query(q): Query<ClockQuery>) -> Response {
+///
+/// The shell stays public even when a Bearer token is configured. If the
+/// request carries the configured `Authorization: Bearer` header (for example
+/// injected by a reverse proxy) or a valid Clock View session cookie, the
+/// response also mints/rotates the short-lived HttpOnly session cookie so the
+/// page's same-origin `fetch`/`EventSource` requests authenticate. Neither the
+/// configured Bearer token nor the session credential is embedded in the HTML.
+pub async fn clock_html(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClockQuery>,
+) -> Response {
     let lo = q.lo.unwrap_or(DEFAULT_LO);
     let hi = q.hi.unwrap_or(DEFAULT_HI);
 
@@ -279,13 +299,16 @@ pub async fn clock_html(State(state): State<AppState>, Query(q): Query<ClockQuer
 
     let poll = state.poll_status_rx.borrow().clone();
     let poll_ms = poll.poll_interval_secs.saturating_mul(1000).max(1000);
+    let auth_enabled = state.bearer_token.is_some();
+    let session_ttl_ms = auth::CLOCK_SESSION_TTL.as_millis();
 
     // No patient label source exists yet; emit `null` rather than fabricating
     // a name. When a label becomes available it must be the abbreviated form
-    // ("Anna M.") — never a full name (PHI).
+    // ("Anna M.") — never a full name (PHI). `auth` and `sessionTtlMs` are
+    // non-secret UI hints for cookie renewal; no token is ever embedded here.
     let config = format!(
         "<script>window.CLOCK_CONFIG = {{\
-unit:{unit},lo:{lo},hi:{hi},patientLabel:null,pollMs:{poll_ms},eink:{eink},dark:{dark}\
+unit:{unit},lo:{lo},hi:{hi},patientLabel:null,pollMs:{poll_ms},eink:{eink},dark:{dark},auth:{auth},sessionTtlMs:{session_ttl_ms}\
 }};</script>",
         unit = serde_json::to_string(unit).unwrap_or_else(|_| "\"mgdl\"".into()),
         lo = lo,
@@ -293,6 +316,7 @@ unit:{unit},lo:{lo},hi:{hi},patientLabel:null,pollMs:{poll_ms},eink:{eink},dark:
         poll_ms = poll_ms,
         eink = eink,
         dark = dark_js,
+        auth = auth_enabled,
     );
 
     let html = match CLOCK_HTML.split_once("</head>") {
@@ -306,7 +330,135 @@ unit:{unit},lo:{lo},hi:{hi},patientLabel:null,pollMs:{poll_ms},eink:{eink},dark:
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+
+    if let Some(secret) = state.bearer_token.as_ref() {
+        let existing = auth::valid_clock_cookie(&state, &headers);
+        let should_issue = auth::bearer_header_matches(secret, &headers) || existing.is_some();
+        if should_issue {
+            match auth::issue_clock_session(&state, existing) {
+                Ok(Some(token)) => {
+                    resp.headers_mut().insert(
+                        axum::http::header::SET_COOKIE,
+                        auth::clock_cookie_header(&token, auth::request_is_secure(&headers)),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => tracing::warn!("failed to mint Clock View session credential"),
+            }
+        }
+    }
     resp
+}
+
+/// `GET /clock/session` — exchange the configured Bearer token for a
+/// short-lived HttpOnly Clock View session cookie, or renew an existing
+/// cookie.
+///
+/// - `?token=<configured bearer>` (one-time exchange link) or an
+///   `Authorization: Bearer <configured bearer>` header mints a session and
+///   redirects `303` to the sibling `../clock` page with `Cache-Control:
+///   no-store` and `Referrer-Policy: no-referrer`.
+/// - A valid `gluco_clock` cookie rotates the credential and returns `204`.
+/// - Missing, forged, or expired credentials return `401` (`AUTH001`).
+/// - With no configured Bearer token the endpoint simply redirects to
+///   `../clock` without setting a cookie.
+pub async fn clock_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClockSessionQuery>,
+) -> Response {
+    let Some(secret) = state.bearer_token.as_ref() else {
+        return redirect_to_clock();
+    };
+
+    let secure = auth::request_is_secure(&headers);
+
+    // Explicit exchange link: always validate the token and redirect (never
+    // silently fall back to cookie renewal when the token is wrong).
+    if let Some(provided) = q.token.as_deref() {
+        if !auth::token_matches(secret, provided) {
+            return session_response(auth::unauthorized());
+        }
+        let existing = auth::valid_clock_cookie(&state, &headers);
+        return match auth::issue_clock_session(&state, existing) {
+            Ok(Some(token)) => {
+                let mut resp = redirect_to_clock();
+                resp.headers_mut().insert(
+                    axum::http::header::SET_COOKIE,
+                    auth::clock_cookie_header(&token, secure),
+                );
+                resp
+            }
+            Ok(None) => session_response(auth::unauthorized()),
+            Err(_) => session_unavailable(),
+        };
+    }
+
+    // Renewal path runs before the Bearer-header check so reverse proxies that
+    // inject the configured Bearer on every request still get a quiet 204
+    // from the page's periodic renewal fetch.
+    if let Some(old) = auth::valid_clock_cookie(&state, &headers) {
+        return match state.clock_sessions.renew(old, auth::CLOCK_SESSION_TTL) {
+            Ok(Some(token)) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::SET_COOKIE,
+                    auth::clock_cookie_header(&token, secure),
+                );
+                session_response(resp)
+            }
+            Ok(None) => session_response(auth::unauthorized()),
+            Err(_) => session_unavailable(),
+        };
+    }
+
+    // Header-only exchange (curl, proxy, or non-browser client).
+    if auth::bearer_header_matches(secret, &headers) {
+        return match state.clock_sessions.mint(auth::CLOCK_SESSION_TTL) {
+            Ok(token) => {
+                let mut resp = redirect_to_clock();
+                resp.headers_mut().insert(
+                    axum::http::header::SET_COOKIE,
+                    auth::clock_cookie_header(&token, secure),
+                );
+                resp
+            }
+            Err(_) => session_unavailable(),
+        };
+    }
+
+    session_response(auth::unauthorized())
+}
+
+/// Attach `Cache-Control: no-store` and `Referrer-Policy: no-referrer` to a
+/// session response so credentials and one-time exchange URLs never leak via
+/// caches or `Referer`.
+fn session_response<R: IntoResponse>(inner: R) -> Response {
+    let mut resp = no_store(inner);
+    resp.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Redirect relative to the sibling `/clock` page, preserving any HA Ingress
+/// path prefix. Never reflects the request query string.
+fn redirect_to_clock() -> Response {
+    session_response((
+        StatusCode::SEE_OTHER,
+        [(
+            axum::http::header::LOCATION,
+            HeaderValue::from_static("../clock"),
+        )],
+    ))
+}
+
+fn session_unavailable() -> Response {
+    session_response((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "session_unavailable" })),
+    ))
 }
 
 /// `GET /clock/state` — JSON snapshot of the latest reading.
@@ -1061,6 +1213,7 @@ mod tests {
             clock_history: new_history(),
             mqtt_connected: None,
             dlq_depth: None,
+            clock_sessions: crate::api::new_clock_sessions(),
         }
     }
 
