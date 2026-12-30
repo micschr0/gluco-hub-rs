@@ -184,8 +184,11 @@ GLUCO_HUB__HTTP__BIND=0.0.0.0:9090 GLUCO_HUB__POLLER__INTERVAL_SECS=30 ./gluco-h
 | `GET /healthz`        | public          | `{"status":"ok","version":"…"}`            |
 | `GET /metrics`        | optional Bearer | Operational Prometheus metrics (v0.0.4)   |
 | `GET /glucose/latest` | optional Bearer | Latest cached reading, or `503` + `API001` |
+| `GET /clock/state`, `/clock/history`, `/clock/events` | optional Bearer or Clock View cookie | Clock View JSON / SSE data |
+| `GET /clock/session`  | optional Bearer or Clock View cookie | Mints/renews the Clock View cookie; redirects to `/clock` on exchange |
+| `GET /clock`, `/`     | public          | Clock View HTML shell (mints a cookie when the Bearer header is present) |
 
-Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` puts `/metrics`, `/glucose/*` and the Clock View data endpoints (`/clock/state`, `/clock/history`, `/clock/events`) behind Bearer auth; the Clock View HTML shell (`/clock`, `/`) always stays public. Every response also carries the header `X-Disclaimer: not-for-medical-use` — that header is the canonical machine-readable disclaimer signal; long-form text lives in `DISCLAIMER.md`. Example reading response:
+Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` puts `/metrics`, `/glucose/*` and the Clock View data endpoints behind auth. The Clock View HTML shell (`/clock`, `/`) stays public, but its same-origin `fetch`/`EventSource` requests authenticate with a short-lived `HttpOnly`, `SameSite=Strict`, host-only cookie (`Path=/`, `Max-Age=300`, `Secure` behind TLS/forwarded HTTPS) scoped to the clock data endpoints — it cannot access `/glucose/*` or `/metrics`, and the configured bearer never appears in HTML, JS, or data URLs. Mint the cookie once with `GET /clock/session?token=<bearer>` (redirects to `/clock` with `no-store`/`no-referrer`) or let a reverse proxy send `Authorization: Bearer` on `/clock`; long-lived displays renew the cookie automatically and show an expired state instead of reconnecting forever. Every response also carries the header `X-Disclaimer: not-for-medical-use` — that header is the canonical machine-readable disclaimer signal; long-form text lives in `DISCLAIMER.md`. Example reading response:
 
 ```json
 {
