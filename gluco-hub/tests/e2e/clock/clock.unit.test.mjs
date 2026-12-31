@@ -16,7 +16,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.resolve(__dirname, '../../../src/api/clock.html');
 const html = fs.readFileSync(HTML_PATH, 'utf8');
 
-const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => m[1]);
 const appScript = scripts.find((s) => s.includes('function classifyZone'));
 assert(appScript, 'clock.html application script not found');
 
