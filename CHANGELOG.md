@@ -14,6 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   then prunes stale worktree metadata. `main`, `staging`, the current branch and
   branches checked out in a worktree are kept; worktrees with uncommitted changes
   are only reported, never removed.
+- **Community files** — added `CODE_OF_CONDUCT.md`, `SUPPORT.md`, bug report and
+  feature request issue templates, and a pull request template; `SECURITY.md`
+  now documents the supported release policy and what to include in a report.
+- **Licence notices and headers** — added `NOTICE` with the
+  `AGPL-3.0-or-later` notice and Copyright (C) 2026 micschr0, set workspace
+  `authors`/`repository` metadata, and added SPDX headers to the Clock View HTML
+  and clock end-to-end test scripts. `LICENSE` remains verbatim.
 
 ### Changed
 
@@ -33,6 +40,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Named source keys are validated** — keys under `[source.sources]`
   must be 1–21 ASCII letters, digits, `-`, or `_`, so heartbeat paths
   and per-source MQTT topics/client IDs stay valid.
+- **Documentation aligned with runtime behavior** — reconciled `README.md`,
+  `.env.example`, `config.example.toml`, `docs/ARCHITECTURE.md`,
+  `docs/EXTENDING.md`, `docs/VERIFICATION.md`, and `docs/V3_VALIDATION.md` with
+  the implemented API, configuration validation, MQTT/Nightscout behavior, and
+  error-code mapping; the example config now defaults `http.bind` to
+  `127.0.0.1:8080` and leaves optional source/sink blocks commented out for
+  credentials-free smoke runs.
+- **Release workflow and operations docs** — removed pull-request remnants from
+  `release.yml`, documented the release/tag workflow, branch and tag
+  protections, GitHub security settings, and the disabled non-provider
+  secret-scanning gap in `docs/OPERATIONS.md`, and restored Renovate tracking
+  of `compose.example.yml`.
+- **Internal artifacts and ignore rules** — removed `AGENTS.md`, `CLAUDE.md`,
+  and `docs/agents/`, moved sanitized architecture, command, PR, and
+  code-convention guidance into `CONTRIBUTING.md` (updating the task-doc check
+  accordingly), and ignored `state/`, `.aws/`, and `test-results/` in
+  `.gitignore`.
+
+### Removed
+
+- **Obsolete `cosign-smoke` workflow** — removed the stale
+  `.github/workflows/cosign-smoke.yml`, which only ran on a former feature
+  branch.
 
 ### Fixed
 
@@ -120,6 +150,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **CLI and V3 validation fixes** — `gluco-hub --version` prints the
   package version, and the V3 checklist/integration test now expect the
   `[NS002]` code for a wrong Nightscout `api_secret`.
+- **First-run CLI and helper scripts** — the startup disclaimer no longer
+  references the removed `SCOPE.md`, `scripts/smoke.sh` checks for `curl`
+  before running and cleans all temporary files through one work directory,
+  and `scripts/ns-dryrun.sh` documents the `/api/v1/entries.json` probe
+  endpoint.
 
 ## [2026.1206.1] - 2026-12-06
 
