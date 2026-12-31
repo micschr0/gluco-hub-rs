@@ -262,6 +262,19 @@ fn validate_glucose_param(value: f64, name: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+/// Validate both thresholds and require `lo < hi` so the zone classifier has
+/// a non-empty in-range interval.
+fn validate_thresholds(lo: f64, hi: f64) -> Result<(), String> {
+    validate_glucose_param(lo, "lo")?;
+    validate_glucose_param(hi, "hi")?;
+    if lo >= hi {
+        return Err(format!(
+            "invalid thresholds: lo ({lo}) must be less than hi ({hi})"
+        ));
+    }
+    Ok(())
+}
+
 /// `GET /clock` — serve the HTML page with `window.CLOCK_CONFIG` injected just
 /// before `</head>`. The config is derived from the query params plus the
 /// current poll interval from the status watch channel.
@@ -281,10 +294,7 @@ pub async fn clock_html(
     let hi = q.hi.unwrap_or(DEFAULT_HI);
 
     // Validate after applying defaults so NaN/out-of-range explicit values are caught.
-    if let Err(msg) = validate_glucose_param(lo, "lo") {
-        return no_store((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
-    }
-    if let Err(msg) = validate_glucose_param(hi, "hi") {
+    if let Err(msg) = validate_thresholds(lo, hi) {
         return no_store((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
     }
     let unit = normalise_unit(&q.unit);
@@ -477,10 +487,7 @@ pub async fn clock_state(State(state): State<AppState>, Query(q): Query<ClockQue
     let lo = q.lo.unwrap_or(DEFAULT_LO);
     let hi = q.hi.unwrap_or(DEFAULT_HI);
 
-    if let Err(msg) = validate_glucose_param(lo, "lo") {
-        return no_store((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
-    }
-    if let Err(msg) = validate_glucose_param(hi, "hi") {
+    if let Err(msg) = validate_thresholds(lo, hi) {
         return no_store((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
     }
     let unit = normalise_unit(&q.unit).to_string();
@@ -531,14 +538,20 @@ pub async fn clock_history(State(state): State<AppState>) -> Response {
 /// Subscribes to the broadcast channel fed by the poll loop. Sets
 /// `X-Accel-Buffering: no` plus a keep-alive heartbeat so the Ingress proxy
 /// does not buffer or reap the stream. When the `X-Gluco-Eink` request header
-/// is `1`, the server throttles events to changes greater than 1 mg/dL or a
-/// 5-minute heartbeat interval (e-ink panels should not refresh on noise).
-pub async fn clock_events_sse(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let eink = headers
+/// is `1` or the `?eink=1` query flag is set (EventSource cannot set headers),
+/// the server throttles events to changes greater than 1 mg/dL or a 5-minute
+/// heartbeat interval (e-ink panels should not refresh on noise).
+pub async fn clock_events_sse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClockQuery>,
+) -> Response {
+    let header_eink = headers
         .get("X-Gluco-Eink")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
+    let eink = header_eink || flag_truthy(&q.eink);
 
     let rx = state.clock_tx.subscribe();
     let stream = reading_event_stream(rx, eink).take_until(async move {
@@ -661,6 +674,19 @@ mod tests {
     }
 
     #[test]
+    fn zone_respects_custom_thresholds_with_fixed_urgent_bounds() {
+        assert_eq!(glucose_zone(53.9, 60.0, 220.0), "hypo");
+        assert_eq!(glucose_zone(54.0, 60.0, 220.0), "low");
+        assert_eq!(glucose_zone(59.9, 60.0, 220.0), "low");
+        assert_eq!(glucose_zone(60.0, 60.0, 220.0), "in_range");
+        assert_eq!(glucose_zone(220.0, 60.0, 220.0), "in_range");
+        assert_eq!(glucose_zone(220.1, 60.0, 220.0), "high");
+        assert_eq!(glucose_zone(250.0, 60.0, 220.0), "high");
+        assert_eq!(glucose_zone(250.1, 60.0, 220.0), "very_high");
+        assert_eq!(glucose_zone(120.0, 130.0, 220.0), "low");
+    }
+
+    #[test]
     fn trend_mapping_covers_all_variants() {
         assert_eq!(trend_to_num_label(Trend::DoubleUp), (7, "rising_fast"));
         assert_eq!(trend_to_num_label(Trend::SingleUp), (6, "rising"));
@@ -776,6 +802,102 @@ mod tests {
         assert_eq!(json["hi"], 180.0);
         assert!(json["delta"].is_null());
         assert!(json["patient_label"].is_null());
+    }
+
+    #[tokio::test]
+    async fn state_uses_custom_thresholds_for_zone() {
+        use crate::api::router_with_state;
+        use axum::body::Body;
+        use axum::http::Request;
+        use gluco_hub_core::Timestamp;
+        use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, ReadingCache, SourceId};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cache = ReadingCache::new();
+        cache.update(&[Reading {
+            patient_id: PatientId::new("p1").unwrap(),
+            source_id: SourceId::new("primary").unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+            glucose: GlucoseMgDl::new(123.0).unwrap(),
+            trend: Trend::Flat,
+        }]);
+        let app = router_with_state(test_state(Some(cache)));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/clock/state?lo=130&hi=220")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["zone"], "low");
+        assert_eq!(json["lo"], 130.0);
+        assert_eq!(json["hi"], 220.0);
+
+        let resp = app
+            .oneshot(
+                Request::get("/clock/state?lo=60&hi=110")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["zone"], "high");
+    }
+
+    #[tokio::test]
+    async fn clock_html_and_state_reject_reversed_thresholds_with_400() {
+        use crate::api::router_with_state;
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use gluco_hub_core::Timestamp;
+        use gluco_hub_core::{GlucoseMgDl, PatientId, Reading, ReadingCache, SourceId};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cache = ReadingCache::new();
+        cache.update(&[Reading {
+            patient_id: PatientId::new("p1").unwrap(),
+            source_id: SourceId::new("primary").unwrap(),
+            timestamp: Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+            glucose: GlucoseMgDl::new(123.0).unwrap(),
+            trend: Trend::Flat,
+        }]);
+        let app = router_with_state(test_state(Some(cache)));
+
+        for path in [
+            "/clock?lo=180&hi=70",
+            "/clock?lo=120&hi=120",
+            "/clock/state?lo=180&hi=70",
+            "/clock/state?lo=120&hi=120",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{path}"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let error = json["error"].as_str().expect("error message");
+            assert!(error.contains("must be less than"), "{path}: {error}");
+        }
     }
 
     #[tokio::test]
@@ -1116,19 +1238,19 @@ mod tests {
         assert_eq!(json["zone"], "in_range");
     }
 
-    /// E-ink throttle: with `X-Gluco-Eink: 1`, a reading whose |delta| from
-    /// the last emitted value is <= 1.0 (and within the 300 s heartbeat
-    /// window) is suppressed, while a |delta| > 1.0 passes through.
+    /// E-ink throttle: with `X-Gluco-Eink: 1` or `?eink=1`, a reading whose
+    /// |delta| from the last emitted value is <= 1.0 (and within the 300 s
+    /// heartbeat window) is suppressed, while a |delta| > 1.0 passes through.
     ///
     /// Drives the live `clock_events_sse` handler so the assertion exercises
-    /// the real header parsing + stream wiring, not just the combinator:
+    /// the real request parsing + stream wiring, not just the combinator:
     ///   1. first reading (120.0)  -> always emitted (no prior value)
     ///   2. +0.5 (120.5)           -> suppressed (small change, fresh)
     ///   3. +5.0 over #1 (125.0)   -> emitted (big change)
+    ///
     /// Because #2 is suppressed, the SECOND `reading` frame the client sees
     /// must be 125.0, never 120.5.
-    #[tokio::test]
-    async fn sse_eink_throttle_suppresses_small_delta_passes_large() {
+    async fn assert_sse_eink_throttle(path: &str, use_header: bool) {
         use crate::api::router_with_state;
         use axum::body::Body;
         use axum::http::Request;
@@ -1138,15 +1260,11 @@ mod tests {
         let tx = state.clock_tx.clone();
         let app = router_with_state(state);
 
-        let resp = app
-            .oneshot(
-                Request::get("/clock/events")
-                    .header("X-Gluco-Eink", "1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let mut req = Request::get(path);
+        if use_header {
+            req = req.header("X-Gluco-Eink", "1");
+        }
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let mk = |v: f64| ClockReadingEvent {
@@ -1179,6 +1297,16 @@ mod tests {
             json["value"], 125.0,
             "small-delta reading must be skipped; next emit is the big change: {second}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_eink_throttle_suppresses_small_delta_passes_large() {
+        assert_sse_eink_throttle("/clock/events", true).await;
+    }
+
+    #[tokio::test]
+    async fn sse_eink_throttle_engages_with_query_eink_param() {
+        assert_sse_eink_throttle("/clock/events?eink=1", false).await;
     }
 
     // --- test helpers ---

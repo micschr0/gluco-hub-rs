@@ -998,9 +998,9 @@
   // -------------------------------------------------------------------------
 
   function classifyZone(mgdl) {
-    if (mgdl < 54)  return 'hypo';
-    if (mgdl < 70)  return 'low';
-    if (mgdl <= 180) return 'inrange';
+    if (mgdl < 54) return 'hypo';
+    if (mgdl < CFG.lo) return 'low';
+    if (mgdl <= CFG.hi) return 'inrange';
     if (mgdl <= 250) return 'high';
     return 'veryhigh';
   }
@@ -1088,8 +1088,24 @@
   const history = []; // [{ ts, mgdl }]
 
   function pushHistory(ts, mgdl) {
+    const last = history[history.length - 1];
+    if (last && ts <= last.ts) return;
     history.push({ ts, mgdl });
     if (history.length > HISTORY_MAX) history.shift();
+  }
+
+  function mergeHistory(points) {
+    const byTs = new Map();
+    for (const pt of [...points, ...history]) {
+      if (typeof pt.ts === 'number' && typeof pt.mgdl === 'number') {
+        byTs.set(pt.ts, { ts: pt.ts, mgdl: pt.mgdl });
+      }
+    }
+    const merged = [...byTs.values()]
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-HISTORY_MAX);
+    history.length = 0;
+    history.push(...merged);
   }
 
   // Seed from the clock/history endpoint (best-effort, non-blocking). The
@@ -1101,11 +1117,7 @@
     })
     .then(data => {
       if (!Array.isArray(data)) return;
-      data.forEach(pt => {
-        if (typeof pt.ts === 'number' && typeof pt.mgdl === 'number') {
-          pushHistory(pt.ts, pt.mgdl);
-        }
-      });
+      mergeHistory(data);
     })
     .catch(() => {}); // history is optional; swallow errors silently
 

@@ -714,10 +714,9 @@ async fn poll_loop_single(
                 )
                 .increment(1);
                 let newest = cache.as_ref().and_then(|cache| {
-                    if batch.is_empty() {
+                    if batch.is_empty() || !cache.update(&batch) {
                         return None;
                     }
-                    cache.update(&batch);
                     ::metrics::counter!(metrics::COUNTER_CACHE_UPDATES).increment(1);
                     cache.latest()
                 });
@@ -733,7 +732,9 @@ async fn poll_loop_single(
                     last_poll_failed_at = None;
                 }
 
-                // Publish the newest reading to Clock View SSE subscribers.
+                // Publish a newly cached reading to Clock View SSE subscribers.
+                // Repeated polls of the same timestamp keep `newest` as `None`,
+                // so neither SSE nor sparkline history receives duplicates.
                 // The delta is computed against the previous iteration's value
                 // (the cache holds a single slot, so it has no history). The
                 // broadcast event uses the Clock View defaults (mg/dL, lo=70,
@@ -1572,5 +1573,74 @@ mod tests {
             with_dlq.path().join("state").is_dir(),
             "enabling the DLQ must create the configured state dir"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_poll_of_same_reading_publishes_once_to_clock() {
+        struct CountingSource {
+            id: SourceId,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            reading: Reading,
+        }
+
+        #[async_trait::async_trait]
+        impl Source for CountingSource {
+            fn id(&self) -> &SourceId {
+                &self.id
+            }
+
+            async fn fetch_latest(&self) -> Result<Vec<Reading>, CoreError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![self.reading.clone()])
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = Arc::new(CountingSource {
+            id: SourceId::new("primary").unwrap(),
+            calls: calls.clone(),
+            reading: one_reading(),
+        });
+        let cache = ReadingCache::new();
+        let (status_tx, _status_rx) =
+            tokio::sync::watch::channel(poll_status::PollStatus::default());
+        let (clock_tx, mut clock_rx) = tokio::sync::broadcast::channel(16);
+        let history = api::new_history();
+        let clock_sink = api::ClockSink {
+            tx: Arc::new(clock_tx),
+            history: history.clone(),
+        };
+        let poller = tokio::spawn(poll_loop_single(
+            "default".to_string(),
+            source,
+            Some(cache),
+            Vec::new(),
+            Duration::from_millis(10),
+            None,
+            Arc::new(status_tx),
+            clock_sink,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while calls.load(std::sync::atomic::Ordering::SeqCst) < 4
+            || history.lock().unwrap().is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "poll loop did not complete four cycles"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        poller.abort();
+
+        let event = clock_rx.try_recv().expect("first reading published");
+        assert_eq!(event.value, 120.0);
+        assert!(
+            matches!(
+                clock_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "repeated polls of the same timestamp must not re-publish"
+        );
+        assert_eq!(history.lock().unwrap().len(), 1);
     }
 }

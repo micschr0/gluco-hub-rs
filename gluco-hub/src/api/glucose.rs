@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use gluco_hub_core::Reading;
 use serde::Serialize;
@@ -19,19 +19,29 @@ struct ApiError {
 ///
 /// Returns the most recent reading observed across all sources, or
 /// `503 Service Unavailable` (`error_code: "API001"`) when the cache has
-/// not yet been populated by the poller.
+/// not yet been populated by the poller. Every response sets
+/// `Cache-Control: no-store` because it carries PHI.
 pub async fn latest(State(state): State<AppState>) -> Response {
     match state.cache.latest() {
-        Some(reading) => Json(ReadingDto::from(reading)).into_response(),
-        None => (
+        Some(reading) => no_store(Json(ReadingDto::from(reading))),
+        None => no_store((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ApiError {
                 error_code: "API001",
                 message: "no readings available yet",
             }),
-        )
-            .into_response(),
+        )),
     }
+}
+
+/// Wraps an `IntoResponse` value by appending `Cache-Control: no-store`.
+fn no_store<R: IntoResponse>(inner: R) -> Response {
+    let mut resp = inner.into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 #[derive(Serialize)]
@@ -90,6 +100,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+        );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["error_code"], "API001");
@@ -126,6 +142,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+        );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["glucose_mgdl"], 123.0);

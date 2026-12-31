@@ -68,6 +68,11 @@ function serveClockHtml(res, overrides = {}, auth = null) {
   res.end(injected);
 }
 
+// Shared clock so the state snapshot and newest history point carry the same
+// reading timestamp, matching the real server's single-reading cache.
+const MOCK_NOW = Date.now();
+const STATE_TIMESTAMP = MOCK_NOW - 30_000;
+
 function makeState() {
   return {
     value: 120,
@@ -75,7 +80,7 @@ function makeState() {
     trend: 4,
     trend_label: 'stable',
     delta: 5,
-    timestamp_ms: Date.now() - 30_000,
+    timestamp_ms: STATE_TIMESTAMP,
     poll_interval_ms: 60000,
     zone: 'in_range',
     patient_label: null,
@@ -85,16 +90,15 @@ function makeState() {
 }
 
 function makeHistory() {
-  const now = Date.now();
   const base = [80, 85, 90, 95, 100, 105, 110, 115, 118, 120,
-                122, 125, 120, 115, 110, 118, 122, 124, 120, 118];
+                122, 125, 120, 115, 110, 118, 122, 124, 120, 120];
   return base.map((mgdl, i) => ({
-    ts: now - (base.length - 1 - i) * 5 * 60 * 1000,
+    ts: STATE_TIMESTAMP - (base.length - 1 - i) * 5 * 60 * 1000,
     mgdl,
   }));
 }
 
-function startSseStream(res, control = null) {
+function startSseStream(res, control = null, autoEvents = true) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-store',
@@ -114,7 +118,7 @@ function startSseStream(res, control = null) {
   res.write(': keepalive\n\n');
 
   // First SSE reading: hypo (45 mg/dL, SingleDown)
-  const t1 = setTimeout(() => {
+  const t1 = autoEvents ? setTimeout(() => {
     send('reading', {
       value: 45,
       unit: 'mgdl',
@@ -124,10 +128,10 @@ function startSseStream(res, control = null) {
       timestamp_ms: Date.now(),
       zone: 'hypo',
     });
-  }, 600);
+  }, 600) : null;
 
   // Second SSE reading: high (210 mg/dL, FortyFiveUp)
-  const t2 = setTimeout(() => {
+  const t2 = autoEvents ? setTimeout(() => {
     send('reading', {
       value: 210,
       unit: 'mgdl',
@@ -137,15 +141,15 @@ function startSseStream(res, control = null) {
       timestamp_ms: Date.now(),
       zone: 'high',
     });
-  }, 1800);
+  }, 1800) : null;
 
   const ka = setInterval(() => {
     if (!res.writableEnded) res.write(': keepalive\n\n');
   }, 15_000);
 
   res.on('close', () => {
-    clearTimeout(t1);
-    clearTimeout(t2);
+    if (t1) clearTimeout(t1);
+    if (t2) clearTimeout(t2);
     clearInterval(ka);
     if (control) control.sseClients.delete(res);
   });
@@ -208,12 +212,43 @@ function createControl() {
       }
       this.sseClients.clear();
     },
+    emitReading(data) {
+      for (const res of this.sseClients) {
+        if (!res.writableEnded) {
+          res.write(`event: reading\ndata: ${JSON.stringify(data)}\n\n`);
+        }
+      }
+    },
   };
 }
 
+function validateThresholds(overrides) {
+  const lo = 'lo' in overrides ? overrides.lo : DEFAULT_CONFIG.lo;
+  const hi = 'hi' in overrides ? overrides.hi : DEFAULT_CONFIG.hi;
+  if (!Number.isFinite(lo) || lo < 20 || lo > 600) {
+    return `invalid lo: ${lo} is outside the medical glucose range [20, 600] mg/dL`;
+  }
+  if (!Number.isFinite(hi) || hi < 20 || hi > 600) {
+    return `invalid hi: ${hi} is outside the medical glucose range [20, 600] mg/dL`;
+  }
+  if (lo >= hi) {
+    return `invalid thresholds: lo (${lo}) must be less than hi (${hi})`;
+  }
+  return null;
+}
+
 function handleClockRequest(relPath, req, res, queryOverrides = {}, ctx = {}) {
-  const { params, auth, control } = ctx;
+  const { params, auth, control, autoEvents } = ctx;
   const clean = relPath.split('?')[0];
+
+  if (clean === '/clock' || clean === '/clock/' || clean === '/clock/state') {
+    const thresholdError = validateThresholds(queryOverrides);
+    if (thresholdError) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: thresholdError }));
+      return;
+    }
+  }
 
   if (clean === '/clock' || clean === '/clock/') {
     serveClockHtml(res, queryOverrides, auth);
@@ -275,7 +310,7 @@ function handleClockRequest(relPath, req, res, queryOverrides = {}, ctx = {}) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(makeState()));
     } else if (clean === '/clock/events') {
-      startSseStream(res, control);
+      startSseStream(res, control, autoEvents);
     } else {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(makeHistory()));
@@ -296,11 +331,12 @@ export function createMockServer(port = 0, options = {}) {
   return new Promise((resolve, reject) => {
     const auth = createAuth(options);
     const control = createControl();
+    const autoEvents = options.autoEvents !== false;
     const server = http.createServer((req, res) => {
       const urlObj = new URL(req.url, `http://localhost`);
       const pathname = urlObj.pathname;
       const queryOverrides = parseQueryOverrides(urlObj.search.slice(1));
-      const ctx = { params: urlObj.searchParams, auth, control };
+      const ctx = { params: urlObj.searchParams, auth, control, autoEvents };
 
       if (pathname.startsWith(INGRESS_PREFIX)) {
         const relPath = pathname.slice(INGRESS_PREFIX.length) || '/';

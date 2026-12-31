@@ -28,9 +28,13 @@ impl ReadingCache {
 
     /// Merge a batch of readings into the cache, keeping the one with the
     /// highest `timestamp`. Empty batches are a no-op.
-    pub fn update(&self, batch: &[Reading]) {
+    ///
+    /// Returns `true` only when the cached reading was replaced (first write
+    /// or strictly newer timestamp). Callers use this to avoid re-publishing
+    /// an unchanged reading.
+    pub fn update(&self, batch: &[Reading]) -> bool {
         let Some(newest_in_batch) = batch.iter().max_by_key(|r| r.timestamp) else {
-            return;
+            return false;
         };
 
         let mut guard = self.inner.write().expect("ReadingCache RwLock poisoned");
@@ -41,6 +45,7 @@ impl ReadingCache {
         if should_replace {
             *guard = Some(newest_in_batch.clone());
         }
+        should_replace
     }
 }
 
@@ -69,7 +74,7 @@ mod tests {
     #[test]
     fn empty_batch_is_noop() {
         let cache = ReadingCache::new();
-        cache.update(&[]);
+        assert!(!cache.update(&[]));
         assert!(cache.latest().is_none());
     }
 
@@ -91,5 +96,21 @@ mod tests {
         cache.update(&[reading(1_000, 100.0)]);
         let latest = cache.latest().expect("cache populated");
         assert_eq!(latest.glucose.get(), 110.0);
+    }
+
+    #[test]
+    fn update_reports_whether_reading_was_replaced() {
+        let cache = ReadingCache::new();
+        assert!(cache.update(&[reading(1_000, 100.0)]));
+        assert!(
+            !cache.update(&[reading(1_000, 100.0)]),
+            "same timestamp must not replace"
+        );
+        assert!(
+            !cache.update(&[reading(900, 90.0)]),
+            "older timestamp must not replace"
+        );
+        assert!(cache.update(&[reading(1_001, 105.0)]));
+        assert_eq!(cache.latest().unwrap().glucose.get(), 105.0);
     }
 }
