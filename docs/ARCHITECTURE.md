@@ -145,16 +145,19 @@ inner errors in `CoreError::Source` (`[CORE003]`) or `CoreError::Sink`
 runtime fan-out and poll loop extract the leading prefix for logs and
 metrics, so `error_code` labels reflect the wrapper today:
 
-- `cgm_source_fetch_errors_total{error_code}` and the source-fetch error
-  log use `CORE003` for wrapped source failures; a fetch timeout uses
-  `TIMEOUT`.
+- `cgm_source_fetch_errors_total{error_code}` uses `CORE003` for wrapped
+  source failures and `TIMEOUT` for fetch timeouts; the source-fetch error
+  log records `error_code="CORE003"` (the timeout warning has no
+  `error_code` field).
 - `cgm_sink_push_errors_total{error_code}` and the sink-push warning use
   the first bracketed prefix of the wrapped error's `Display`, currently
-  `CORE004` for wrapped sink failures; a push timeout uses `TIMEOUT`. An
+  `CORE004` for wrapped sink failures; a push timeout records the metric
+  label `TIMEOUT` (the timeout warning has no `error_code` field). An
   error without a parseable prefix maps to `UNKNOWN`.
-- Inner LLU/NS/MQTT codes remain embedded in the wrapped error message
-  and are what `scripts/*-dryrun.sh` exit codes classify on via
-  `classify_by_prefix` in `main.rs`.
+- Inner LLU/NS/MQTT codes remain in the error `Display` (including wrapped
+  `CoreError` messages), and the `scripts/*-dryrun.sh` exit codes classify
+  the full error chain by these prefixes via `classify_by_prefix` in
+  `main.rs`.
 
 Per-sink connection failures logged directly by the MQTT sink's event
 loop (before wrapping in `CoreError`) still report their inner
