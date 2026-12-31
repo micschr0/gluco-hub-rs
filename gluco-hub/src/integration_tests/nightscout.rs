@@ -116,8 +116,8 @@ async fn wrong_api_secret_surfaces_as_sink_error() {
     let err = result.expect_err("must fail with wrong api_secret");
     let msg = err.to_string();
     assert!(
-        msg.contains("NS00") || msg.contains("401") || msg.contains("Unauthorized"),
-        "expected NS-auth-error code in {msg:?}"
+        msg.contains("[NS002]"),
+        "expected [NS002] auth error in {msg:?}"
     );
 }
 
