@@ -1,0 +1,67 @@
+name: Feature request
+description: Propose an improvement or a new source or sink
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Please read [DISCLAIMER.md](https://github.com/micschr0/gluco-hub-rs/blob/main/DISCLAIMER.md) first: clinical features, medical decision logic, and hosted services are out of scope.
+
+        Do not include secrets, tokens, patient IDs, or glucose readings in this issue.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight checks
+      options:
+        - label: This request fits the project scope and is not a clinical or medical decision feature.
+          required: true
+        - label: I searched existing issues and the roadmap notes for a similar request.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve? Who benefits?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, configuration, or integration you would like.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you tried.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Source (LibreLink Up or new upstream)
+        - Sink (Nightscout, MQTT, or new downstream)
+        - HTTP API / Clock View
+        - Configuration / deployment
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Links, API references, or mockups that help explain the request.
+    validations:
+      required: false
