@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Fail when a public Taskfile task is missing from the AGENTS.md Commands table.
+# Fail when a public Taskfile task is missing from the CONTRIBUTING.md Commands table.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -33,7 +33,7 @@ documented_tasks="$(awk '
     n=split($0, parts, "|")
     if (n >= 3) print parts[2]
   }
-' AGENTS.md | grep -oE "\`task [A-Za-z0-9_.:-]+\`" | sed -E "s/^\`task (.*)\`\$/\1/" | sort -u || true)"
+' CONTRIBUTING.md | grep -oE "\`task [A-Za-z0-9_.:-]+\`" | sed -E "s/^\`task (.*)\`\$/\1/" | sort -u || true)"
 
 missing=0
 while IFS= read -r task; do
@@ -47,7 +47,7 @@ while IFS= read -r task; do
     done
     [ "$internal" -eq 1 ] && continue
     if ! grep -qxF "$task" <<<"$documented_tasks"; then
-        echo "✗ Taskfile task '$task' is missing from the AGENTS.md Commands table" >&2
+        echo "✗ Taskfile task '$task' is missing from the CONTRIBUTING.md Commands table" >&2
         missing=1
     fi
 done <<<"$public_tasks"
@@ -55,4 +55,4 @@ done <<<"$public_tasks"
 if [ "$missing" -ne 0 ]; then
     exit 1
 fi
-echo "✓ all public Taskfile tasks are documented in AGENTS.md"
+echo "✓ all public Taskfile tasks are documented in CONTRIBUTING.md"

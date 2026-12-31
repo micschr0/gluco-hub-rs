@@ -11,6 +11,12 @@ config.toml
 compose.yml
 !compose.example.yml
 
+# Local runtime state, cloud credentials, and test output
+# (`state/` holds the persistent DLQ, which can contain health data)
+state/
+.aws/
+test-results/
+
 # IDE
 /.idea/
 /.vscode/

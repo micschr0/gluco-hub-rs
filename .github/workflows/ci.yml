@@ -100,7 +100,7 @@ jobs:
       - name: test clean-git script
         run: bash scripts/test-clean-git.sh
 
-      - name: check Taskfile tasks documented in AGENTS.md
+      - name: check Taskfile tasks documented in CONTRIBUTING.md
         run: bash scripts/check-task-docs.sh
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
