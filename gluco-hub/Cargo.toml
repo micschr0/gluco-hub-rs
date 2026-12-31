@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "gluco-hub-rs binary: polls LibreLink Up, exposes glucose via HTTP, pushes to Nightscout."
 # Binary crate — never published to crates.io. Marking explicitly so
 # `cargo deny check bans` accepts the path dependency on

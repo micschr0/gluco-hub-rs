@@ -6,7 +6,9 @@ members = ["gluco-hub-core", "gluco-hub"]
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-or-later"
-authors = []
+authors = ["micschr0"]
+repository = "https://github.com/micschr0/gluco-hub-rs"
+homepage = "https://github.com/micschr0/gluco-hub-rs"
 version = "2026.1206.1"
 
 # Canonical version reference. Member crates use `serde = { workspace = true }`.
