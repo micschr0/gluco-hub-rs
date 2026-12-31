@@ -18,6 +18,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Load MQTT client certificates and private keys with the maintained rustls PEM parser.
+- **Stricter Nightscout URL validation** — `base_url` must be a valid
+  `http` or `https` URL with a non-empty host; credentials in the URL
+  (userinfo) are rejected, and plaintext `http` is allowed only for
+  `localhost`, `127.0.0.1`, or `[::1]`.
+- **Environment overrides keep secret values exact** — values such as
+  `00123`, `1e3`, or `True` are no longer coerced to numbers or booleans;
+  typed configuration fields still parse from the environment.
+- **MQTT mTLS settings are validated as a pair** — `client_cert_file`
+  and `client_key_file` must be set together and require `tls = true`.
+  One-sided settings fail with `mtls_cert_key_pair`/`mtls_requires_tls`
+  (or `[MQTT008]` at client setup) instead of silently falling back to
+  non-mTLS. `config.example.toml` now shows both paths.
+- **Named source keys are validated** — keys under `[source.sources]`
+  must be 1–21 ASCII letters, digits, `-`, or `_`, so heartbeat paths
+  and per-source MQTT topics/client IDs stay valid.
 
 ### Fixed
 
@@ -40,7 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   automatically and show an expired-session overlay on HTTP 401 instead of
   reconnecting forever.
 - **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
-  pushes (`[NS002]`/`[NS003]`, e.g. HTTP 400/401) no longer enqueue the batch;
+  pushes (`[NS003]`, e.g. HTTP 400) no longer enqueue the batch;
   already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3
   consecutive fatal failures (counted in `cgm_dlq_poisoned_total`), so fresh
   readings keep flowing.
@@ -53,6 +68,58 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Tokio worker. Disk operations are ordered per sink by a monotonic
   generation under an apply lock, so a cancelled older in-flight write
   cannot overwrite or delete newer queued state or resurrect a deleted queue.
+- **LLU and Nightscout no longer follow redirects** — both HTTP clients
+  reject 3xx responses, preventing credentials or request bodies from
+  being forwarded to another host and POST redirects from becoming GETs.
+- **LLU uses the login-resolved region** — the region returned by a
+  login redirect is now used for connections, graph requests, and
+  `llu dryrun` instead of the configured region.
+- **LLU rate-limit retry loop** — the client no longer sleeps after the
+  final HTTP 429 attempt.
+- **LLU source fetch timeout** — source fetches get their own timeout
+  (at least 900 seconds) instead of the 20-second sink push cap, so
+  request timeouts and `Retry-After` waits can complete.
+- **Dry-run logs stay off stdout** — tracing output in plain and JSON
+  modes now goes to stderr, so `dryrun` and `ns-dryrun` stdout remains
+  valid JSON.
+- **DLQ: cap no longer drops the current batch** — `max_entries` is
+  applied only when persisting entries after a failed push; the batch
+  being delivered in the current cycle is never trimmed.
+- **DLQ: poison files are owner-only** — on Unix the poison file is
+  created and kept with mode `0600`, protecting patient IDs and glucose
+  readings from other local users.
+- **Nightscout auth failures no longer poison the DLQ backlog** — 401
+  and 403 responses are retryable instead of parking queued readings
+  after repeated failures, so the backlog drains once credentials are
+  fixed.
+- **Nightscout 403 has a distinct auth error code** — HTTP 403 now
+  reports `[NS006]` instead of the fatal payload-rejection `[NS003]`.
+- **DLQ: repeatedly rejected batches are isolated** — a fatal rejection
+  of fresh readings no longer parks healthy queued entries; after three
+  consecutive rejections only the fresh batch is parked, and the push
+  succeeds so the router watermark advances.
+- **`/glucose/latest` is never cached** — both 200 readings and 503
+  `API001` responses now send `Cache-Control: no-store`.
+- **Clock View honors custom thresholds** — zone coloring uses the
+  configured `lo`/`hi` bounds with fixed 54/250 urgent bounds, and
+  `GET /clock` and `/clock/state` reject inverted bounds (`lo >= hi`)
+  with HTTP 400.
+- **Clock View e-ink throttle works in browsers** — the SSE endpoint
+  accepts `?eink=1` in addition to the `X-Gluco-Eink: 1` header because
+  `EventSource` cannot set headers.
+- **Clock View no longer duplicates readings** — the poll loop publishes
+  SSE/history only when a newer reading replaces the cache, and the
+  browser ignores timestamps at or before its latest point while merging
+  history and state by timestamp.
+- **Smoke test is isolated and cleans up** — `scripts/smoke.sh` launches
+  the binary with a clean environment, picks a free localhost port, uses
+  temporary state/response files removed on exit, and honors
+  `CARGO_TARGET_DIR`.
+- **Release Grype scan uses the configured policy** — the scan job now
+  checks out the repository so `.grype.yaml` is detected.
+- **CLI and V3 validation fixes** — `gluco-hub --version` prints the
+  package version, and the V3 checklist/integration test now expect the
+  `[NS002]` code for a wrong Nightscout `api_secret`.
 
 ## [2026.1206.1] - 2026-12-06
 
