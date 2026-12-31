@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! MQTT v5 sink (V2). Backed by `rumqttc 0.25` (rustls only — no
-//! OpenSSL anywhere in the tree per CLAUDE.md).
+//! OpenSSL anywhere in the tree).
 //!
 //! Topic layout:
 //! * `<prefix>/glucose` — one JSON payload per Reading, QoS configurable,

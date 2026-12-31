@@ -1,5 +1,5 @@
 # gluco-hub supply-chain policy.
-# CLAUDE.md mandates `cargo deny check` for every new dep — this file
+# Run `cargo deny check` (or `task audit`) for every new dep — this file
 # encodes the policy so the gate is reproducible across machines and CI.
 
 [graph]
@@ -63,7 +63,7 @@ wildcards = "deny"
 # crates.io. This flag allows them while still rejecting external
 # wildcards.
 allow-wildcard-paths = true
-# Per CLAUDE.md: rustls only, no OpenSSL anywhere in the tree.
+# Project transport policy: rustls only, no OpenSSL anywhere in the tree.
 # Adding any of these to a Cargo.toml fails this check loudly.
 deny = [
     # Advisory ignores are global IDs in cargo-deny 0.22.3. Restrict vulnerable
