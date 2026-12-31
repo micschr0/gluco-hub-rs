@@ -245,11 +245,14 @@ Metrics: `cgm_dlq_size{sink=...}` (current size), `cgm_dlq_enqueued_total`
 + `cgm_dlq_drained_total` + `cgm_dlq_evicted_total` +
 `cgm_dlq_poisoned_total` (counters).
 
-A fatal Nightscout rejection (`[NS002]`/`[NS003]`) is not re-queued.
-Readings that were already queued are parked into
-`<state_dir>/dlq/<sink>.poison.jsonl` after three consecutive fatal
-failures; the service never reads that file back, so inspect and delete
-it once the cause is fixed.
+Nightscout auth failures (`[NS002]`/`[NS006]`) are retryable: the queue
+keeps draining once credentials/permissions are fixed. A fatal payload
+rejection (`[NS003]`) is not re-queued. A repeatedly rejected fresh batch
+is isolated into `<state_dir>/dlq/<sink>.poison.jsonl` after three
+consecutive rejections without parking healthy queued entries; queued
+entries rejected on their own are parked after three failures. The
+service never reads that file back, so inspect and delete it once the
+cause is fixed. On Unix the poison file is kept owner-only (`0600`).
 
 Clear a stuck queue manually: stop the service, `rm
 ./state/dlq/<sink>.jsonl`, restart. The watermark in `SinkRouter` is
@@ -299,6 +302,7 @@ the GitHub Packages API docs.
 | `[LLU002]` / `[LLU004]` | Wrong region or app version rejected | Check `region` in config; bump `version` via `GLUCO_HUB__SOURCE__LLU__VERSION=4.17.0`. |
 | `[LLU003]` | Invalid credentials | Re-check email / password in the LibreLinkUp mobile app. |
 | `[NS002]` | Wrong Nightscout api-secret | `GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET` must be the plain-text secret, not the SHA-1 hash. |
+| `[NS006]` | Nightscout denied access (403) | Check the api-secret and Nightscout permissions for this host; the DLQ retries until fixed. |
 | `503` on `/glucose/latest` | Cache empty before first poll | Normal at startup; wait one poll interval (default 60 s). |
 | App version rejected by LibreView | LibreView raised minimum version | Set `GLUCO_HUB__SOURCE__LLU__VERSION=4.17.0` (or latest) and restart. |
 

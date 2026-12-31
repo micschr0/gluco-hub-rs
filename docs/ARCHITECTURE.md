@@ -148,9 +148,10 @@ exit-code contracts are also keyed off these prefixes via
 | LLU009  | `gluco-hub/src/sources/llu/error.rs`| no LLU connection matched selection |
 | NS001   | `gluco-hub/src/sinks/nightscout/client.rs` | HTTP transport error |
 | NS002   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout rejected api-secret (401) |
-| NS003   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned non-success status |
+| NS003   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned non-success status (e.g. 400 rejected payload, unfollowed 3xx) |
 | NS004   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned a transient error (5xx, 429) |
 | NS005   | `gluco-hub/src/sinks/nightscout/client.rs` | invalid Nightscout base URL |
+| NS006   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout forbidden (403) |
 | MQTT001 | `gluco-hub/src/sinks/mqtt/error.rs` | TCP / socket-level transport failure |
 | MQTT002 | `gluco-hub/src/sinks/mqtt/error.rs` | TLS handshake failed |
 | MQTT003 | `gluco-hub/src/sinks/mqtt/error.rs` | Broker refused CONNECT (auth, banned client-id, busy) |
@@ -308,18 +309,25 @@ On each `push(batch)`:
 1. Merge the in-memory queue with `batch`, deduplicated by
    `(source_id, patient_id, timestamp)` and sorted oldest-first across
    every source sharing this DLQ.
-2. Enforce `max_entries` cap — overflow drops the oldest entries and
-   bumps `cgm_dlq_evicted_total`.
-3. Try the inner sink in chunks of at most 500 readings, persisting the
+2. Try the inner sink in chunks of at most 500 readings, persisting the
    remainder after every delivered chunk — a timeout or cancellation
    keeps the progress of the chunks already delivered. On success: clear
    the queue, delete the file, bump `cgm_dlq_drained_total`. On a
-   retryable failure: persist the merged set atomically
+   retryable failure (transport, 5xx/429, auth `[NS002]`/`[NS006]`) or
+   a fatal payload rejection (`[NS003]`): enforce `max_entries` only on
+   the entries being persisted, dropping the oldest and bumping
+   `cgm_dlq_evicted_total`, then persist atomically
    (`tempfile::NamedTempFile::persist`) and bump
-   `cgm_dlq_enqueued_total` by the number of newly-added readings. On a
-   fatal Nightscout rejection (`[NS002]`/`[NS003]`): do not enqueue the
-   batch; after three consecutive fatal failures park the queued entries
-   into `<sink>.poison.jsonl` (`cgm_dlq_poisoned_total`).
+   `cgm_dlq_enqueued_total` by the number of newly-added readings. A
+   batch being delivered is never trimmed.
+3. On a fatal payload rejection (`[NS003]`): never enqueue the fresh
+   batch. A rejected fresh batch does not increment the failed-attempt
+   streak of already-queued entries; after three consecutive rejections
+   the fresh batch is isolated into `<sink>.poison.jsonl`
+   (`cgm_dlq_poisoned_total`) and the push returns success so the
+   router watermark advances, while healthy queued entries stay active.
+   If only already-queued entries were rejected, three consecutive
+   failures park those queued entries (`cgm_dlq_poisoned_total`).
 
 On startup `DlqSink::open` reads any pre-existing JSONL file into the
 in-memory queue, so the first push after a restart replays whatever

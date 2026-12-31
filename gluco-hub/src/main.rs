@@ -115,9 +115,10 @@ const NSDRYRUN_EXIT_TABLE: &[(&str, u8)] = &[
     ("[NS005]", 2), // invalid base URL → config bucket
     ("[CFG", 2),    // config / env
     ("[NS001]", 3), // transport
-    ("[NS002]", 4), // 401 / 403 auth
-    ("[NS003]", 5), // unexpected status
+    ("[NS002]", 4), // 401 auth
+    ("[NS003]", 5), // unexpected status / rejected payload
     ("[NS004]", 5), // retryable
+    ("[NS006]", 4), // 403 forbidden
 ];
 
 /// Surface the not-for-medical-use posture once on every binary start,
@@ -1416,6 +1417,7 @@ mod tests {
         assert_eq!(to_n(mk("[NS002]")), to_n(ExitCode::from(4)));
         assert_eq!(to_n(mk("[NS003]")), to_n(ExitCode::from(5)));
         assert_eq!(to_n(mk("[NS004]")), to_n(ExitCode::from(5)));
+        assert_eq!(to_n(mk("[NS006]")), to_n(ExitCode::from(4)));
         assert_eq!(to_n(mk("totally unrelated panic")), to_n(ExitCode::FAILURE));
     }
 

@@ -3,7 +3,7 @@
 //! `NightscoutSink` — implements `Sink` over `NightscoutClient`.
 //!
 //! The trait error type is `CoreError`, but we want the inner LLU/NS
-//! `error_code` ("NS001"…"NS005") to survive into metrics labels. We
+//! `error_code` ("NS001"…"NS006") to survive into metrics labels. We
 //! embed the code as a `[NSxxx]` prefix in `CoreError::Sink::message`
 //! so the poll-loop fan-out can extract it without coupling to NS
 //! types.
@@ -131,6 +131,87 @@ mod tests {
             panic!("expected CoreError::Sink");
         };
         assert!(message.starts_with("[NS002]"), "got: {message}");
+    }
+
+    #[tokio::test]
+    async fn push_403_carries_ns006() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let err = build_sink(&server)
+            .push(&[one_reading()])
+            .await
+            .unwrap_err();
+        let CoreError::Sink { message } = err else {
+            panic!("expected CoreError::Sink");
+        };
+        assert!(message.starts_with("[NS006]"), "got: {message}");
+    }
+
+    #[tokio::test]
+    async fn auth_errors_then_201_drain_dlq_backlog() {
+        use crate::dlq::DlqSink;
+        use gluco_hub_core::Sink as _;
+        use std::sync::Arc;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(403))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sink = Arc::new(build_sink(&server));
+        let dlq = DlqSink::open(sink, dir.path(), 1000).unwrap();
+        let batch = [
+            reading_at(1_700_000_000, 100.0),
+            reading_at(1_700_000_300, 110.0),
+        ];
+
+        // Cycle 1: 401 is retryable, so the batch is queued in the DLQ.
+        assert!(dlq.push(&batch).await.is_err());
+        assert_eq!(dlq.current_size().await, 2);
+        // Cycles 2-3: 403 then 401 keep the backlog queued, never poisoned.
+        for _ in 0..2 {
+            assert!(dlq.push(&[]).await.is_err());
+            assert_eq!(dlq.current_size().await, 2);
+            assert!(!dir.path().join("dlq/nightscout.poison.jsonl").exists());
+        }
+        // Cycle 4: 201 drains everything.
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert!(!dir.path().join("dlq/nightscout.poison.jsonl").exists());
+        let posts = server
+            .received_requests()
+            .await
+            .expect("requests")
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 4, "401, 403, 401, 201");
+        let last_body: serde_json::Value = serde_json::from_slice(&posts[3].body).unwrap();
+        assert_eq!(last_body.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
