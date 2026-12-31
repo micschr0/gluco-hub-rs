@@ -139,13 +139,26 @@ not-for-medical-use`.
 ## Error-code namespaces
 
 Every error variant in this codebase carries a stable `[XXXNNN]`
-prefix in its `Display` impl. The same prefix appears in JSON logs
-under `error_code` and in metric labels under
-`cgm_source_fetch_errors_total{error_code}` and
-`cgm_sink_push_errors_total{error_code}`. Timeouts use the label
-`TIMEOUT`; an error without a parseable prefix uses `UNKNOWN`. The
-`scripts/*-dryrun.sh` exit-code contracts are also keyed off these prefixes
-via `classify_by_prefix` in `main.rs`.
+prefix in its `Display` impl. Source and sink providers wrap their
+inner errors in `CoreError::Source` (`[CORE003]`) or `CoreError::Sink`
+(`[CORE004]`), keeping the inner code in the wrapped message text. The
+runtime fan-out and poll loop extract the leading prefix for logs and
+metrics, so `error_code` labels reflect the wrapper today:
+
+- `cgm_source_fetch_errors_total{error_code}` and the source-fetch error
+  log use `CORE003` for wrapped source failures; a fetch timeout uses
+  `TIMEOUT`.
+- `cgm_sink_push_errors_total{error_code}` and the sink-push warning use
+  the first bracketed prefix of the wrapped error's `Display`, currently
+  `CORE004` for wrapped sink failures; a push timeout uses `TIMEOUT`. An
+  error without a parseable prefix maps to `UNKNOWN`.
+- Inner LLU/NS/MQTT codes remain embedded in the wrapped error message
+  and are what `scripts/*-dryrun.sh` exit codes classify on via
+  `classify_by_prefix` in `main.rs`.
+
+Per-sink connection failures logged directly by the MQTT sink's event
+loop (before wrapping in `CoreError`) still report their inner
+`MQTTxxx` code.
 
 | Prefix | Source                                | Meaning |
 | ------ | ------------------------------------- | ------- |

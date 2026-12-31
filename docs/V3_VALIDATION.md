@@ -119,12 +119,16 @@ File any unticked item as an issue before the merge / release.
 
 ## 7. Negative / error paths
 
-- [ ] Wrong NS api_secret: `cgm_sink_push_errors_total{sink="nightscout",error_code="NS002"}`
-      increments; DLQ accumulates; container does not crash.
-- [ ] Wrong MQTT password: logs carry `error_code="MQTT003"`, the broker
-      connection is retried with backoff, `/api/v1/status` reports
-      `data.mqtt.connected=false`, and pushes that fail while disconnected
-      surface as `MQTT004` in logs and `cgm_sink_push_errors_total`.
+- [ ] Wrong NS api_secret: `cgm_sink_push_errors_total{sink="nightscout",error_code="CORE004"}`
+      increments (the wrapped error message contains `[NS002]`); DLQ
+      accumulates; container does not crash.
+- [ ] Wrong MQTT password: the MQTT sink connection logs carry
+      `error_code="MQTT003"`, the broker connection is retried with
+      backoff, `/api/v1/status` reports `data.mqtt.connected=false`, and
+      pushes that fail while disconnected surface as
+      `error_code="CORE004"` in the fan-out log and
+      `cgm_sink_push_errors_total` (the wrapped message contains
+      `[MQTT004]`).
 - [ ] `check-config` rejects an empty `GLUCO_HUB__SOURCE__LLU__PASSWORD`
       with `[CFG007]`.
 

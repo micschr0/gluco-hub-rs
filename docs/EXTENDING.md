@@ -257,7 +257,7 @@ async fn webhook_sink_posts_readings() {
 
 ## Conventions
 
-- **Errors**: wrap integration failures in `CoreError::Sink` / `CoreError::Source` with a stable `[XXXNNN]` prefix (for example `[NS001]`, `[MQTT001]`, `[WH001]`) in the `Display` message so logs and metrics can extract the error code.
+- **Errors**: wrap integration failures in `CoreError::Sink` / `CoreError::Source` and give the inner error a stable `[XXXNNN]` prefix (for example `[NS001]`, `[MQTT001]`, `[WH001]`) in its `Display` message. The inner code stays in the wrapped error text, while the runtime fan-out log and metric label currently extract the outer `CORE003`/`CORE004` wrapper prefix.
 - **Logs**: emit `tracing` events with structured fields — never log secrets, tokens, patient IDs, or glucose readings.
 - **Idempotency**: the poller may retry `push()` after timeouts or restarts; make sinks idempotent or rely on the destination's deduplication.
 - **Validation**: validate config at startup via `validator`, not at push time.
