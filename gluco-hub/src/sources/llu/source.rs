@@ -139,7 +139,7 @@ impl LluSource {
 
     async fn fetch_connections(&self) -> Result<Vec<Connection>, LluError> {
         let tokens = self.ensure_tokens().await?;
-        let connections = match self.client.connections(&tokens, self.creds.region).await {
+        let connections = match self.client.connections(&tokens, tokens.region).await {
             Ok(v) => v,
             Err(error @ (LluError::Unauthorized { .. } | LluError::InvalidHeader { .. })) => {
                 warn!(
@@ -148,7 +148,7 @@ impl LluSource {
                 );
                 self.invalidate_tokens().await;
                 let tokens = self.ensure_tokens().await?;
-                self.client.connections(&tokens, self.creds.region).await?
+                self.client.connections(&tokens, tokens.region).await?
             }
             Err(e) => return Err(e),
         };
@@ -160,11 +160,7 @@ impl LluSource {
         patient_id: &PatientId,
     ) -> Result<crate::sources::llu::wire::GraphResponse, LluError> {
         let tokens = self.ensure_tokens().await?;
-        match self
-            .client
-            .graph(&tokens, self.creds.region, patient_id)
-            .await
-        {
+        match self.client.graph(&tokens, tokens.region, patient_id).await {
             Ok(v) => Ok(v),
             Err(error @ (LluError::Unauthorized { .. } | LluError::InvalidHeader { .. })) => {
                 warn!(
@@ -173,9 +169,7 @@ impl LluSource {
                 );
                 self.invalidate_tokens().await;
                 let tokens = self.ensure_tokens().await?;
-                self.client
-                    .graph(&tokens, self.creds.region, patient_id)
-                    .await
+                self.client.graph(&tokens, tokens.region, patient_id).await
             }
             Err(e) => Err(e),
         }
@@ -545,6 +539,37 @@ mod tests {
         };
         assert!(message.contains("LLU009"), "got: {message}");
         assert!(message.contains("first"));
+    }
+
+    #[tokio::test]
+    async fn fetch_latest_uses_region_resolved_by_login_redirect() {
+        let eu = MockServer::start().await;
+        let us = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": 0,
+                "data": { "redirect": true, "region": "US" }
+            })))
+            .mount(&eu)
+            .await;
+        mount_happy_path(&us).await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_region_base_url(Region::Eu, eu.uri())
+            .with_region_base_url(Region::Us, us.uri());
+        let source = LluSource::new(
+            SourceId::new("llu").unwrap(),
+            client,
+            creds(),
+            ConnectionSelection::First,
+            TimeZone::UTC,
+        );
+        let readings = source.fetch_latest().await.expect("fetch");
+        assert_eq!(readings.len(), 2);
+        assert_eq!(eu.received_requests().await.expect("requests").len(), 1);
+        assert_eq!(us.received_requests().await.expect("requests").len(), 3);
     }
 
     #[tokio::test]
