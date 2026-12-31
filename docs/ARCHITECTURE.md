@@ -1,13 +1,13 @@
 # gluco-hub architecture
 
 This Rust workspace polls LibreLink Up, caches the latest readings in
-memory, exposes them over HTTP, and pushes them to Nightscout. It contains
-two crates:
+memory, exposes them over HTTP, and pushes them to Nightscout and MQTT. It
+contains two crates:
 
 - **`gluco-hub-core`** — pure domain. `Reading`, newtype IDs
   (`PatientId`, `SourceId`, `GlucoseMgDl`), the `Source` and `Sink`
-  async traits, the `ReadingCache`, and the `CoreError` type. Contains
-  only data and traits — no `reqwest`, `axum`, or `tokio` runtime.
+  async traits, `Timestamp`, the `ReadingCache`, and the `CoreError` type.
+  Contains only data and traits — no `reqwest`, `axum`, or `tokio` runtime.
 - **`gluco-hub`** — the binary; wires concrete `Source` /
   `Sink` impls, the axum HTTP server, the metrics exporter, the
   config loader, the poll loop, and every CLI subcommand.
@@ -17,40 +17,50 @@ two crates:
 ```mermaid
 flowchart LR
     LLU["LibreLink Up\napi-*.libreview.io"]
-    NS["Nightscout v3\nnightscout.example.com"]
-    MQTT_B["MQTT Broker\nv5"]
+    NS["Nightscout\n/api/v1/entries"]
+    MQTT_B["MQTT broker\nv5"]
 
     subgraph Bridge["gluco-hub process"]
         direction LR
-        Poll["poll_loop\n(tokio task)"]
+        Poll["poll_loop_single\n(one tokio task per source)"]
         Cache["ReadingCache\nArc&lt;RwLock&lt;Option&lt;Reading&gt;&gt;&gt;"]
         FanOut["fan_out_to_sinks\n(parallel, per-sink timeout)"]
         Router["SinkRouter\nper-source watermark"]
-        API["axum HTTP API\n/healthz /glucose/latest /metrics"]
+        DLQ["DlqSink\npersistent JSONL queue"]
+        Clock["ClockSink\nSSE broadcast + history ring"]
+        API["axum HTTP API\n/healthz /api/v1/status /glucose/latest\n/metrics /clock/*"]
         Metrics["PrometheusHandle"]
     end
 
     LLU -->|"login → connections → graph"| Poll
     Poll -->|"Vec&lt;Reading&gt;"| Cache
+    Poll -->|"newest reading"| Clock
     Poll -->|"Vec&lt;Reading&gt;"| FanOut
-    FanOut -->|"per-sink filter\n(timestamp &gt; watermark)"| Router
-    Router -->|"POST /api/v3/entries"| NS
-    Router -->|"PUBLISH &lt;prefix&gt;/glucose\n(schema v:1)"| MQTT_B
+    FanOut -->|"per-sink filter\n(timestamp &gt; per-source watermark)"| Router
+    Router -->|"failed/new batch"| DLQ
+    DLQ -->|"POST /api/v1/entries"| NS
+    DLQ -->|"PUBLISH &lt;prefix&gt;/glucose\n(schema v: 1)"| MQTT_B
     Cache --> API
+    Clock --> API
     Metrics --> API
 ```
+
+With multiple configured sources, the lexicographically first source name
+supplies the shared HTTP cache, Clock View, and poll status; every source's
+batch fans out to all sinks that accept that source.
 
 ## One poll cycle
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Poll as poll_loop
+    participant Poll as poll_loop_single
     participant Src as LluSource
     participant LLU as LibreLink Up
     participant Cache as ReadingCache
-    participant Sink as NightscoutSink
-    participant NS as Nightscout
+    participant Router as SinkRouter
+    participant DLQ as DlqSink
+    participant NS as Nightscout / MQTT sink
 
     Poll->>Src: fetch_latest()
     alt no cached token (or expired)
@@ -63,17 +73,22 @@ sequenceDiagram
     LLU-->>Src: data.graphData: [GlucoseMeasurement]
     Src-->>Poll: Vec<Reading> (oldest-first)
     Poll->>Cache: update(&batch)
-    Poll->>Sink: push(&batch)
-    Sink->>NS: GET /api/v3/entries?count=1
-    NS-->>Sink: { result: [{date}] }
-    note over Sink: filter batch:<br/>r.timestamp_ms > last_entry.date
-    alt at least one survivor
-        Sink->>NS: POST /api/v3/entries (filtered)
-        NS-->>Sink: 201
-    else everything already known to NS
-        note over Sink: skip POST
+    Poll->>Router: push_filtered(source_id, &batch)
+    Router->>Router: drop readings <= source watermark
+    alt at least one new reading
+        Router->>DLQ: push(filtered readings)
+        DLQ->>NS: POST /api/v1/entries or PUBLISH <prefix>/glucose
+        NS-->>DLQ: success
+        DLQ-->>Router: Ok (drain queued readings first)
+        Router->>Router: advance watermark to max timestamp
+    else nothing new
+        Router-->>Poll: Ok (no sink call)
     end
 ```
+
+Nightscout deduplicates entries server-side by `date` and `type`, so the
+sink does not perform its own pre-upload `GET` check (a shared last-entry
+watermark was wrong for multi-source deployments).
 
 ## Build identity
 
@@ -93,24 +108,33 @@ comma-joined list of enabled Cargo features.
 flowchart TB
     Req["incoming request"]
     Public["public router"]
-    Auth["bearer middleware"]
-    Glucose["glucose router"]
+    Bearer["require_bearer middleware"]
+    ClockAuth["require_clock_auth middleware"]
 
     Req --> Public
     Public -->|"/healthz"| H["200 health.rs"]
-    Public -->|"/metrics"| Auth
-    Public -->|"/glucose/*"| Auth
-    Auth -->|"token ok or auth disabled"| Glucose
-    Auth -->|"token ok or auth disabled"| M["200 operational metrics"]
-    Auth -->|"missing/wrong token"| AuthFail["401 AUTH001"]
-    Glucose -->|"/latest"| G["200 reading or 503 API001"]
+    Public -->|"/api/v1/status"| S["200 status JSON / 503 no_reading_yet\nstatus.rs (no-store)"]
+    Public -->|"/clock, /"| Shell["200 Clock View HTML shell"]
+    Public -->|"/clock/session"| Session["exchange/renew bearer or cookie"]
+    Public -->|"/metrics"| Bearer
+    Public -->|"/glucose/*"| Bearer
+    Public -->|"/clock/state /clock/history /clock/events"| ClockAuth
+    Bearer -->|"token ok or auth disabled"| M["200 /metrics or /glucose/latest"]
+    Bearer -->|"missing/wrong token"| AuthFail["401 AUTH001"]
+    ClockAuth -->|"Bearer or clock cookie, or auth disabled"| ClockData["200 clock data"]
+    ClockAuth -->|"missing/wrong/expired"| AuthFail
 ```
 
 `/metrics`, `/glucose/*`, and the Clock View data endpoints (`/clock/state`,
 `/clock/history`, `/clock/events`) run through
 `axum::middleware::from_fn_with_state` only when
-`GLUCO_HUB__HTTP__BEARER_TOKEN` is set. `/healthz` and the
-Clock View HTML shell (`/clock`, `/`) always stay public.
+`GLUCO_HUB__HTTP__BEARER_TOKEN` is set. The Clock View data endpoints also
+accept a short-lived `gluco_clock` HttpOnly cookie minted by
+`GET /clock/session` or by the HTML shell when a valid Bearer header is
+present; that cookie is rejected by `/metrics` and `/glucose/*`.
+`/healthz`, `/api/v1/status`, and the Clock View HTML shell (`/clock`, `/`)
+always stay public. Every response carries `X-Disclaimer:
+not-for-medical-use`.
 
 ## Error-code namespaces
 
@@ -118,9 +142,10 @@ Every error variant in this codebase carries a stable `[XXXNNN]`
 prefix in its `Display` impl. The same prefix appears in JSON logs
 under `error_code` and in metric labels under
 `cgm_source_fetch_errors_total{error_code}` and
-`cgm_sink_push_errors_total{error_code}`. The `scripts/*-dryrun.sh`
-exit-code contracts are also keyed off these prefixes via
-`classify_by_prefix` in `main.rs`.
+`cgm_sink_push_errors_total{error_code}`. Timeouts use the label
+`TIMEOUT`; an error without a parseable prefix uses `UNKNOWN`. The
+`scripts/*-dryrun.sh` exit-code contracts are also keyed off these prefixes
+via `classify_by_prefix` in `main.rs`.
 
 | Prefix | Source                                | Meaning |
 | ------ | ------------------------------------- | ------- |
@@ -136,7 +161,7 @@ exit-code contracts are also keyed off these prefixes via
 | CFG006  | `gluco-hub/src/config.rs`           | TOML references a Source/Sink whose Cargo feature is not compiled in |
 | CFG007  | `gluco-hub/src/config.rs`           | a referenced secret env var resolved to an empty string |
 | API001  | `gluco-hub/src/api/glucose.rs`      | `/glucose/latest` cache empty (503) |
-| AUTH001 | `gluco-hub/src/api/auth.rs`         | missing or invalid bearer token (401) |
+| AUTH001 | `gluco-hub/src/api/auth.rs`         | missing or invalid bearer token / Clock View session (401) |
 | LLU001  | `gluco-hub/src/sources/llu/error.rs`| HTTP transport error |
 | LLU002  | `gluco-hub/src/sources/llu/error.rs`| LLU returned non-success status |
 | LLU003  | `gluco-hub/src/sources/llu/error.rs`| invalid credentials (401 / status:2) |
@@ -146,6 +171,8 @@ exit-code contracts are also keyed off these prefixes via
 | LLU007  | `gluco-hub/src/sources/llu/error.rs`| could not parse LLU timestamp |
 | LLU008  | `gluco-hub/src/sources/llu/error.rs`| LLU rejected token on a data endpoint (401) |
 | LLU009  | `gluco-hub/src/sources/llu/error.rs`| no LLU connection matched selection |
+| LLU010  | `gluco-hub/src/sources/llu/error.rs`| rate limited by LibreLink Up API (429) |
+| LLU011  | `gluco-hub/src/sources/llu/error.rs`| invalid LibreLink Up authentication header |
 | NS001   | `gluco-hub/src/sinks/nightscout/client.rs` | HTTP transport error |
 | NS002   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout rejected api-secret (401) |
 | NS003   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned non-success status (e.g. 400 rejected payload, unfollowed 3xx) |
@@ -165,10 +192,11 @@ exit-code contracts are also keyed off these prefixes via
 
 | Feature           | Crate(s)             | Effect |
 | ----------------- | -------------------- | ------ |
-| `source-llu`      | `gluco-hub`         | **Default.** Real LibreLink Up source. Honours `[source.llu]`; takes precedence over `mock-source`. Activates `dep:sha2`. |
-| `sink-nightscout` | `gluco-hub`         | **Default.** Nightscout v3 sink. Honours `[sink.nightscout]`; fans out from the poller. Activates `dep:sha1`. |
-| `sink-mqtt`       | `gluco-hub`         | V5 MQTT v5 sink (rumqttc 0.25, rustls only). Honours `[sink.mqtt]`; LWT-driven `_health` topic, schema `v: 1` glucose payload, exponential reconnect backoff. Optional mTLS (`client_cert_file` + `client_key_file`), JWT-as-password for LLU, Tailscale MagicDNS discovery (`tailscale_hostname`). Activates `dep:rumqttc`, `dep:bytes`, `dep:tokio-util`, `dep:rustls-pki-types`, `dep:rustls-native-certs`. Bundled in published GHCR images. |
+| `source-llu`      | `gluco-hub`         | **Default.** Real LibreLink Up source. Honours `[source.llu]` and `[source.sources.*]`; takes precedence over `mock-source`. Activates `dep:reqwest`, `dep:sha2`, `jiff/tzdb-bundle-always`. |
+| `sink-nightscout` | `gluco-hub`         | **Default.** Nightscout sink (`/api/v1/entries`). Honours `[sink.nightscout]`; fans out from the poller. Activates `dep:reqwest`, `dep:sha1`. |
+| `sink-mqtt`       | `gluco-hub`         | MQTT v5 sink (rumqttc 0.25, rustls only). Honours `[sink.mqtt]`; LWT-driven `_health` topic, schema `v: 1` glucose payload, exponential reconnect backoff. Optional mTLS (`client_cert_file` + `client_key_file`), Tailscale MagicDNS discovery (`tailscale_hostname`), per-source client IDs/topics (`per_source`). Activates `dep:reqwest`, `dep:rumqttc`, `dep:bytes`, `dep:tokio-util`, `dep:rustls-pki-types`, `dep:rustls-native-certs`. Bundled in published GHCR images. |
 | `mock-source`     | `gluco-hub`, `gluco-hub-core` | In-memory canned source for offline tests; opt-in only. |
+| `integration-tests` | `gluco-hub`       | Test-only container-backed suite (enables `sink-mqtt`, `sink-nightscout`, `mock-source`, `testcontainers`, `uuid`). Requires Docker; not part of `task check`. |
 
 `build_default_source(&Config)` and `build_sinks(&Config)` in
 `main.rs` apply the feature gates at runtime. `verify_features(&Config)`
@@ -198,39 +226,43 @@ Truth table for a single Sink (Source is symmetric):
 | off           | absent     | sink not in binary; no-op |
 | off           | present    | `[CFG006]` at startup — operator intent vs. build reality mismatch |
 
-The published GHCR image enables every stable feature, so only the
-runtime layer matters for most operators: drop a `[sink.…]` block from
-`config.toml` to disable that sink. The compile-time layer serves
-operators who build their own image and want a smaller binary or
-tighter audit surface.
+The published GHCR image builds with `source-llu sink-nightscout
+sink-mqtt` (see `Dockerfile` and `release.yml`), so only the runtime layer
+matters for most operators: drop a `[sink.…]` block from `config.toml` to
+disable that sink. The compile-time layer serves operators who build their
+own image and want a smaller binary or tighter audit surface.
 
 ## Configuration reference
 
 All keys live in TOML; `GLUCO_HUB__SECTION__KEY=…` overrides any value at
 runtime (double underscore as separator). Supply secrets through
-environment variables — never embed them in TOML.
+environment variables or `password_file` — never embed them in TOML.
+`config.toml` itself is optional; built-in defaults apply when no file is
+present.
 
 | TOML path                           | Type     | Required | Validation | Notes |
 | ----------------------------------- | -------- | -------- | ---------- | ----- |
-| `[http] bind`                       | SocketAddr | yes (default `127.0.0.1:8080`) | parsed | |
-| `[http] bearer_token`               | SecretString | no | — | supply via `GLUCO_HUB__HTTP__BEARER_TOKEN`; when set, /glucose/* and the Clock View data endpoints require `Authorization: Bearer <token>` |
+| `[http] enabled`                    | bool     | no (default `true`) | bool | disable to run without a TCP listener (MQTT-only); liveness via `<state.dir>/.alive.<source>` |
+| `[http] bind`                       | SocketAddr | yes (default `127.0.0.1:8080`) | parsed | safe local default; use `0.0.0.0:8080` in containers |
+| `[http] bearer_token`               | SecretString | no | non-empty if set | supply via `GLUCO_HUB__HTTP__BEARER_TOKEN`; when set, `/metrics`, `/glucose/*`, and the Clock View data endpoints require auth. Ignored with a warning when `http.enabled = false` |
 | `[poller] interval_secs`            | u64      | yes (default `60`) | range 30..=600 | LLU updates every ~60 s |
 | `[source.llu] email`                | string   | yes (LLU only) | email format | |
-| `[source.llu] password`             | SecretString | one of `password`/`password_file` required | — | supply via `GLUCO_HUB__SOURCE__LLU__PASSWORD` |
-| `[source.llu] password_file`        | path     | one of `password`/`password_file` required | readable file | 0600 file for Docker/K8s secrets; single trailing newline stripped |
-| `[source.llu] region`               | string   | yes (LLU only) | matches the canonical region table | |
+| `[source.llu] password`             | SecretString | one of `password`/`password_file` required | non-empty | supply via `GLUCO_HUB__SOURCE__LLU__PASSWORD` |
+| `[source.llu] password_file`        | path     | one of `password`/`password_file` required | readable non-empty file | 0600 file for Docker/K8s secrets; single trailing newline stripped |
+| `[source.llu] region`               | string   | yes (LLU only) | matches the canonical region table | AE AP AU CA CN DE EU EU2 FR JP LA RU US |
 | `[source.llu] patient_id`           | string   | no       | 1..=128 chars | pin specific patient when account has multiple |
-| `[source.llu] version`              | string   | no       | 1..=32 ASCII graphic | LLU app version header; override without recompile via `GLUCO_HUB__SOURCE__LLU__VERSION` |
-| `[source.llu] timezone`             | string   | no       | valid IANA name      | patient's local timezone for `Timestamp` conversion (default `UTC`) |
-| `[sink.nightscout] base_url`        | string   | yes (NS only) | starts with `http://` or `https://`, 5..=512 chars | |
-| `[sink.nightscout] api_secret`      | SecretString | yes (NS only) | — | supply via `GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET`; raw secret, NOT pre-hashed |
+| `[source.llu] version`              | string   | no       | 1..=32 chars, ASCII graphic or space | LLU app version header; default 4.17.0; override via `GLUCO_HUB__SOURCE__LLU__VERSION` or config |
+| `[source.llu] timezone`             | string   | no       | 1..=64 chars, valid IANA name | patient's local timezone for `Timestamp` conversion (default `UTC`) |
+| `[source.sources.<name>]`           | table    | no       | name 1..=21 ASCII `[A-Za-z0-9_-]`; same fields as `[source.llu]` | named multi-source accounts; `[source.llu]` wins (with warning) when both are present |
+| `[sink.nightscout] base_url`        | string   | yes (NS only) | 5..=512 chars, `http://`/`https://`, no userinfo; plaintext `http` only for loopback | |
+| `[sink.nightscout] api_secret`      | SecretString | yes (NS only) | non-empty | supply via `GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET`; raw secret, NOT pre-hashed |
 | `[sink.nightscout] device`          | string   | no       | 1..=128 chars | shows in NS UI source column (default `gluco-hub`) |
 | `[sink.nightscout] app`             | string   | no       | 1..=128 chars | NS app field (default `gluco-hub`) |
 | `[sink.mqtt] broker_host`           | string   | yes (MQTT only) | 1..=253 chars | hostname or IP, no scheme |
 | `[sink.mqtt] broker_port`           | u16      | yes (MQTT only) | 1..=65535 | 1883 plain, 8883 TLS by IANA |
 | `[sink.mqtt] client_id`             | string   | yes (MQTT only) | 1..=23 chars, `[A-Za-z0-9_-]` | conservative MQTT 5 limit |
 | `[sink.mqtt] username`              | string   | no       | 1..=256 chars | optional |
-| `[sink.mqtt] password`              | SecretString | no | — | supply via `GLUCO_HUB__SINK__MQTT__PASSWORD` |
+| `[sink.mqtt] password`              | SecretString | no | non-empty if set | supply via `GLUCO_HUB__SINK__MQTT__PASSWORD` |
 | `[sink.mqtt] topic_prefix`          | string   | yes (MQTT only) | 1..=200 chars, no `+`/`#`, no leading/trailing `/` | publishes to `<prefix>/{glucose,_health,_stats}` |
 | `[sink.mqtt] qos`                   | int      | no (default `1`) | 0\|1\|2 | glucose publish QoS |
 | `[sink.mqtt] keep_alive_secs`       | u64      | no (default `30`) | 5..=300 | |
@@ -241,13 +273,20 @@ environment variables — never embed them in TOML.
 | `[sink.mqtt] discovery_enabled`     | bool     | no (default `false`) | bool | opt-in HA MQTT auto-discovery |
 | `[sink.mqtt] discovery_prefix`      | string   | no (default `homeassistant`) | 1..=200 chars, no `+`/`#`, no leading/trailing `/` | HA discovery topic prefix |
 | `[sink.mqtt] device_name`           | string   | no | 1..=128 chars | friendly device name in HA; defaults to `Gluco Hub (<client_id>)` |
-| `[sink.mqtt] client_cert_file`      | string   | no | 1..=512 chars, path to PEM file | mTLS client certificate (pair with `client_key_file`) |
-| `[sink.mqtt] client_key_file`       | string   | no | 1..=512 chars, path to PEM file | mTLS client private key (pair with `client_cert_file`) |
+| `[sink.mqtt] discovery_unit`        | enum     | no (default `mgdl`) | `mgdl` \| `mmol` | HA discovery unit and `value_template`; wire payload always carries both |
+| `[sink.mqtt] client_cert_file`      | string   | no | 1..=512 chars, path to PEM file | mTLS client certificate (pair with `client_key_file`; requires `tls = true`) |
+| `[sink.mqtt] client_key_file`       | string   | no | 1..=512 chars, path to PEM file | mTLS client private key (pair with `client_cert_file`; requires `tls = true`) |
 | `[sink.mqtt] tailscale_hostname`    | string   | no | 1..=253 chars, Tailscale MagicDNS name; rejected together with `tls = true` | resolve broker IP via tailscaled Local API at startup |
+| `[sink.mqtt] per_source`            | bool     | no (default `false`) | bool | one MQTT sink per source: suffix `client_id` with `_<name>` (within 23 chars) and `topic_prefix` with `/<name>` |
+| `[state] dir`                       | path     | no (default `./state`) | path | holds `dlq/<sink>.jsonl` and `.alive.<source>` heartbeat files |
+| `[dlq] enabled`                     | bool     | no (default `true`) | bool | persist failed sink pushes to disk; `false` loses queued failures on restart |
+| `[dlq] max_entries`                 | usize    | no (default `10000`) | range 100..=1_000_000 | per-sink cap; ~35 days at LLU's 5-min raster |
 
-### Sink layering: SinkRouter → DlqSink → real sink (V3)
+### Sink layering: SinkRouter → DlqSink → real sink
 
-Every configured sink is wrapped twice:
+Every configured sink is wrapped in a `SinkRouter` for watermark
+filtering. With the DLQ enabled (the default), the `SinkRouter` wraps a
+`DlqSink`, which wraps the real transport:
 
 ```
 Vec<Arc<SinkRouter>>            ← exposed to fan_out_to_sinks
@@ -261,11 +300,18 @@ Arc<dyn Sink>                     drain on next successful push)
 NightscoutSink / MqttSink       ← actual transport
 ```
 
+With `[dlq] enabled = false`, `SinkRouter` wraps the real sink directly.
 `SinkRouter`'s watermark only advances when the layered push (DLQ drain
 + live batch) returns `Ok` — so the watermark is always at-or-behind
 "all readings confirmed delivered to the wire".
 
-### Per-source watermark backfill (V3)
+For `per_source = true` MQTT deployments, `build_sinks` creates one
+`MqttSink` per configured source with its own truncated client ID and
+topic prefix, and the router records that destination source so only the
+matching poller pushes to it. Shared destinations (Nightscout, or MQTT
+without `per_source`) accept every poller.
+
+### Per-source watermark backfill
 
 Every `Sink` is wrapped in a [`SinkRouter`](../gluco-hub/src/sink_router.rs)
 that holds a `last_pushed_ts` watermark keyed per upstream `source_id`
@@ -287,18 +333,19 @@ Two operational properties fall out:
 * **Recovery without DLQ.** If a sink is offline for one or several
   cycles, the watermark holds. As soon as the sink recovers, the next
   successful `push` sends every reading newer than the watermark — a
-  drop-in gap-fill within LLU's 24 h history. No persistent queue, no
-  on-disk DLQ machinery.
+  drop-in gap-fill within LLU's 24 h history. (With the DLQ enabled,
+  failures are also persisted, covering longer outages.)
 
 Watermarks are in-memory only. After a process restart the first cycle
-re-sends the full 24 h batch to each sink once (matching the prior
-behaviour); persisting watermarks across restarts is tracked as part of
-the V3 DLQ work. Two Prometheus counters expose the routing decisions:
-`cgm_sink_filtered_total` (readings skipped by the watermark filter)
-and `cgm_sink_replayed_total` (readings sent in recovery — `pushed - 1`
-per cycle, since the steady-state new-reading-per-cycle does not count).
+re-sends the full 24 h batch to each sink once; Nightscout deduplicates
+server-side by `date` and `type`, while MQTT subscribers may see duplicate
+readings. Persisting watermarks is not implemented. Two Prometheus
+counters expose the routing decisions: `cgm_sink_filtered_total` (readings
+skipped by the watermark filter) and `cgm_sink_replayed_total` (readings
+sent in recovery — `pushed - 1` per cycle, since the steady-state
+new-reading-per-cycle does not count).
 
-### Persistent dead-letter queue (V3)
+### Persistent dead-letter queue (DLQ)
 
 `DlqSink` lives between `SinkRouter` and the real sink and persists
 failed pushes to disk so they survive process restarts and outage
@@ -329,16 +376,18 @@ On each `push(batch)`:
    If only already-queued entries were rejected, three consecutive
    failures park those queued entries (`cgm_dlq_poisoned_total`).
 
-On startup `DlqSink::open` reads any pre-existing JSONL file into the
-in-memory queue, so the first push after a restart replays whatever
-was outstanding when the previous run exited.
+On startup `DlqSink::open_with_shared_depth` reads any pre-existing JSONL
+file into the in-memory queue, so the first push after a restart replays
+whatever was outstanding when the previous run exited.
 
 Per-sink files at `<state_dir>/dlq/<sink_name>.jsonl`, one JSON-encoded
 `Reading` per line. Bounded by `[dlq] max_entries` (default 10000 ≈ 35
-days at the LLU 5-min raster). Disable wholesale via `[dlq] enabled =
-false`.
+days at the LLU 5-min raster, allowed 100..=1_000_000). Disable wholesale
+via `[dlq] enabled = false`. Non-retryable batches parked after three
+failures land in `<state_dir>/dlq/<sink_name>.poison.jsonl`, which is
+never read back.
 
-### Home Assistant MQTT auto-discovery (V3, opt-in)
+### Home Assistant MQTT auto-discovery (opt-in)
 
 When `discovery_enabled = true`, the sink publishes two retained config
 messages per ConnAck — one per HA entity, both grouped under one device
@@ -382,7 +431,10 @@ Both entities also carry `has_entity_name: true` (HA renders them as
 `<Device Name> Glucose` / `<Device Name> Trend` and respects user
 renames) and an `origin: { name, sw_version, support_url }` block (HA
 2024.6+ idiom; surfaces the integration name and gluco-hub-rs version
-in HA's device picker).
+in HA's device picker). The device block carries
+`identifiers = ["gluco_hub_<client_id>"]`, manufacturer/model
+`gluco-hub-rs`, `sw_version` = `CARGO_PKG_VERSION`, and a friendly name
+that defaults to `Gluco Hub (<client_id>)` (or `device_name`).
 
 The config payload shape is stable; field names match HA's [MQTT sensor
 discovery schema](https://www.home-assistant.io/integrations/sensor.mqtt/)
@@ -396,6 +448,7 @@ existing ones.
 gluco-hub-core/src/
 ├── lib.rs                  re-exports
 ├── model.rs                Reading, Trend, GlucoseMgDl, PatientId, SourceId
+├── timestamp.rs            Timestamp wrapper over jiff timestamps
 ├── source.rs               Source trait
 ├── sink.rs                 Sink trait
 ├── cache.rs                ReadingCache
@@ -407,14 +460,19 @@ gluco-hub/src/
 │                           poll loop + fan-out, source/sink builders
 ├── config.rs               Config + validators + resolve_secret_file
 ├── metrics.rs              Prometheus recorder + counter/gauge names
-├── sink_router.rs          SinkRouter — per-source watermark filter (V3)
-├── dlq.rs                  DlqSink — persistent per-sink dead-letter queue (V3)
+├── poll_status.rs          PollStatus shared via watch channel
+├── sink_router.rs          SinkRouter — per-source watermark filter
+├── dlq.rs                  DlqSink — persistent per-sink dead-letter queue
 ├── api/
-│   ├── mod.rs              router + AppState
-│   ├── auth.rs             bearer middleware (subtle::ConstantTimeEq)
+│   ├── mod.rs              router + AppState + X-Disclaimer middleware
+│   ├── auth.rs             bearer middleware + Clock View session cookies
+│   ├── clock.rs            /clock HTML, /clock/state, /clock/history,
+│   │                       /clock/events SSE, /clock/session
+│   ├── clock.html          embedded Clock View page
 │   ├── glucose.rs          GET /glucose/latest
 │   ├── health.rs           GET /healthz
-│   └── metrics.rs          GET /metrics
+│   ├── metrics.rs          GET /metrics
+│   └── status.rs           GET /api/v1/status
 ├── sources/
 │   ├── mod.rs              gates llu by feature
 │   └── llu/
@@ -422,7 +480,7 @@ gluco-hub/src/
 │       ├── auth.rs         LluAuthClient: login + connections + graph
 │       ├── headers.rs      version / product / User-Agent / account-id
 │       ├── region.rs       Region enum + base URL table
-│       ├── error.rs        LluError (LLU001..LLU009)
+│       ├── error.rs        LluError (LLU001..LLU011)
 │       ├── wire.rs         JSON-shape types (Connection, GlucoseMeasurement)
 │       ├── mapping.rs      Trend, timestamp, Reading conversions
 │       └── source.rs       LluSource: token cache + 401 retry + Source impl
@@ -435,10 +493,14 @@ gluco-hub/src/
 │   │   └── sink.rs         NightscoutSink: Sink impl (no client-side dedup — see SinkRouter)
 │   └── mqtt/
 │       ├── mod.rs          re-exports + topic-layout doc
-│       ├── error.rs        MqttError (MQTT001..MQTT007)
+│       ├── error.rs        MqttError (MQTT001..MQTT008)
 │       ├── stats.rs        MqttStatsState: live counters + snapshot
 │       ├── wire.rs         GlucosePayload, HealthPayload, StatsPayload
+│       ├── discovery.rs    Home Assistant discovery payloads
+│       ├── tailscale.rs    Tailscale MagicDNS resolution
 │       └── sink.rs         MqttSink: poll + stats tasks + Sink impl
-└── e2e_tests.rs            (test-only) full LLU → cache → NS via wiremock
+├── e2e_tests.rs            (test-only) full LLU → cache → NS via wiremock
+├── sink_routing_tests.rs   (test-only) sink/watermark routing tests
+└── integration_tests/      (test-only, feature `integration-tests`)
+                            container-backed Mosquitto / Nightscout suites
 ```
-

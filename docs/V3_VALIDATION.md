@@ -1,4 +1,4 @@
-# V3 Manual Validation Checklist
+# Manual Validation Checklist
 
 The container-backed integration tests in `gluco-hub/src/integration_tests/`
 cover the protocol-level behaviour against real Mosquitto and Nightscout
@@ -22,7 +22,8 @@ File any unticked item as an issue before the merge / release.
 - [ ] `docker pull ghcr.io/micschr0/gluco-hub:main`
 - [ ] Container has the right version stamp:
       `docker run --rm ghcr.io/micschr0/gluco-hub:main --version`
-      → expected: `gluco-hub <YYYY.MDD.PATCH>` matching `Cargo.toml`.
+      → expected: `gluco-hub <YYYY.MDD.PATCH>` matching the release tag /
+      `Cargo.toml`.
 - [ ] Persistent volume mounted at the configured `[state] dir` (DLQ
       survives container recreation).
 
@@ -33,12 +34,16 @@ File any unticked item as an issue before the merge / release.
       and real Nightscout + MQTT broker reachable.
 - [ ] First glucose reading appears in logs within one `poller.interval_secs`.
 - [ ] `GET /healthz` returns `{"status":"ok","version":"..."}`.
+- [ ] `GET /api/v1/status` returns `200` after the first reading with
+      fresh `data.llu.last_poll_attempt_at`,
+      `data.llu.last_successful_reading_at`, and `Cache-Control: no-store`.
 - [ ] `GET /metrics` exposes `gluco_hub_build_info{...} 1` with the
       expected `version`, `git_sha`, `features` labels.
 
-## 2. Nightscout sink (Production V1)
+## 2. Nightscout sink
 
-- [ ] First reading reaches Nightscout: visible in `/api/v3/entries?count=1`.
+- [ ] First reading reaches Nightscout: visible in
+      `/api/v1/entries.json?count=1`.
 - [ ] `cgm_sink_push_success_total{sink="nightscout"}` increments on
       each successful push cycle.
 - [ ] Stopping NS mid-flight: `cgm_sink_push_errors_total{sink="nightscout"}`
@@ -47,7 +52,7 @@ File any unticked item as an issue before the merge / release.
       OR drains the DLQ — `cgm_sink_replayed_total` and / or
       `cgm_dlq_drained_total` increment, depending on outage duration.
 
-## 3. MQTT sink (V2)
+## 3. MQTT sink
 
 - [ ] First reading visible on `<topic_prefix>/glucose` (subscribe with
       `mosquitto_sub -h <broker> -t '<prefix>/#' -v`).
@@ -57,17 +62,21 @@ File any unticked item as an issue before the merge / release.
       suppress this.)
 - [ ] `<prefix>/_health` retained with `{"online":true,"v":1}` after
       ConnAck.
+- [ ] `<prefix>/_stats` retained with schema `v:1` and counters refreshed
+      every `stats_interval_secs` (uptime, publishes_total,
+      publish_errors_total, connects_total).
 - [ ] Stop gluco-hub: subscribers see `<prefix>/_health` flip to
       `{"online":false,"v":1}` via MQTT LWT within `keep_alive_secs`.
 
-## 4. Home Assistant MQTT auto-discovery (V3 new)
+## 4. Home Assistant MQTT auto-discovery
 
 - [ ] `[sink.mqtt] discovery_enabled = true` in config; restart container.
 - [ ] HA's MQTT integration auto-creates a `sensor.gluco_hub_<client_id>_glucose`
       entity within seconds of ConnAck.
 - [ ] HA *also* auto-creates a sibling `sensor.gluco_hub_<client_id>_trend`
       entity, grouped under the same device as the glucose entity.
-- [ ] Glucose entity state = current mg/dL (or mmol/L).
+- [ ] Glucose entity state = current mg/dL (or mmol/L when
+      `discovery_unit = "mmol"`).
 - [ ] Glucose entity attributes carry `trend`, `source`, `patient`, `ts`.
 - [ ] Trend entity state = current `Trend` variant string (`Flat`,
       `SingleUp`, …) and updates whenever glucose updates.
@@ -81,7 +90,7 @@ File any unticked item as an issue before the merge / release.
       in HA (retained config not deleted; manual cleanup required —
       documented behaviour).
 
-## 5. Backfill via SinkRouter watermark (V3 new)
+## 5. Backfill via SinkRouter watermark
 
 - [ ] Steady-state metrics: `cgm_sink_filtered_total{sink=...}`
       increments by ~287 per poll cycle (LLU returns ~288 readings,
@@ -92,7 +101,7 @@ File any unticked item as an issue before the merge / release.
       Next push cycle drains the missed window — `cgm_sink_replayed_total`
       increments by ~1 per missed cycle.
 
-## 6. Persistent DLQ (V3 new)
+## 6. Persistent DLQ
 
 - [ ] Stop NS (or MQTT) and let the container run for ~10 minutes.
 - [ ] `<state_dir>/dlq/nightscout.jsonl` (or `mqtt.jsonl`) accumulates
@@ -112,17 +121,23 @@ File any unticked item as an issue before the merge / release.
 
 - [ ] Wrong NS api_secret: `cgm_sink_push_errors_total{sink="nightscout",error_code="NS002"}`
       increments; DLQ accumulates; container does not crash.
-- [ ] Wrong MQTT password: `cgm_sink_push_errors_total{sink="mqtt",error_code="MQTT003"}`
-      increments; container retries via rumqttc backoff.
+- [ ] Wrong MQTT password: logs carry `error_code="MQTT003"`, the broker
+      connection is retried with backoff, `/api/v1/status` reports
+      `data.mqtt.connected=false`, and pushes that fail while disconnected
+      surface as `MQTT004` in logs and `cgm_sink_push_errors_total`.
 - [ ] `check-config` rejects an empty `GLUCO_HUB__SOURCE__LLU__PASSWORD`
       with `[CFG007]`.
 
-## 8. Tag / channel sanity
+## 8. Release / channel sanity
 
-- [ ] `docker pull ghcr.io/micschr0/gluco-hub:latest` — equal-or-older
-      than `:main` (no final release cut yet from this batch of changes).
-- [ ] `docker pull ghcr.io/micschr0/gluco-hub:sha-<main-HEAD>` —
-      identical digest to `:main`.
+- [ ] `docker pull ghcr.io/micschr0/gluco-hub:latest` and `:stable`
+      resolve to the newest final CalVer release (same digest).
+- [ ] If a pre-release tag exists, `:testing` points to the latest
+      pre-release and is not newer than `:latest`/`:stable` final releases.
+- [ ] `docker pull ghcr.io/micschr0/gluco-hub:sha-<main-HEAD-short>` —
+      matches the `:main` digest.
+- [ ] `gh attestation verify oci://ghcr.io/micschr0/gluco-hub:<tag> --owner micschr0`
+      succeeds for the release tag under test.
 
 ## Sign-off
 
