@@ -8,7 +8,7 @@
 //!  * idempotency: NS dedups by `(deviceId, date)` in the `entries`
 //!    collection — verified end-to-end against MongoDB persistence;
 //!  * auth-failure path: real NS returns 401, surfaced as a sink-side
-//!    `CoreError::Sink` with NS003.
+//!    `CoreError::Sink` with NS002.
 //!
 //! Each `#[tokio::test]` spins up its own compose stack (NS + Mongo).
 //! Boot is ~30 s; mark `--test-threads=1` in CI to avoid simultaneous

@@ -76,9 +76,10 @@ pub struct DlqConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Per-sink hard cap on queued readings. When exceeded, the oldest
-    /// readings are evicted (logged + `cgm_dlq_evicted_total`). 10000
-    /// covers ~35 days at the 5-min LLU raster.
+    /// Per-sink hard cap on persisted queued readings. When exceeded
+    /// after a failed push, the oldest readings are evicted (logged +
+    /// `cgm_dlq_evicted_total`); a batch being delivered is never
+    /// trimmed. 10000 covers ~35 days at the 5-min LLU raster.
     #[serde(default = "default_dlq_max_entries")]
     #[validate(range(min = 100, max = 1_000_000))]
     pub max_entries: usize,
