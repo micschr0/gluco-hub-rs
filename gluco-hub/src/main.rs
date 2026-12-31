@@ -127,7 +127,7 @@ const NSDRYRUN_EXIT_TABLE: &[(&str, u8)] = &[
 ///
 /// eprintln! is intentional: stderr keeps the disclaimer out of the
 /// machine-readable stdout stream (dryrun JSON) and out of structured
-/// tracing output (which goes to stdout in JSON mode).
+/// tracing output (which also goes to stderr).
 fn print_disclaimer_banner() {
     eprintln!("===========================================================");
     eprintln!(
@@ -146,7 +146,11 @@ fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    // Keep logs on stderr so one-shot dryrun commands leave machine-readable
+    // JSON alone on stdout.
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
 
     if std::env::var_os("GLUCO_HUB_LOG_PRETTY").is_some() {
         builder.init();
@@ -508,11 +512,15 @@ async fn dryrun(cfg: &config::Config) -> Result<()> {
         )
     })?;
     let (client, creds, resolved_version) = build_llu_client_and_creds(llu)?;
-    let region = creds.region;
 
-    info!(region = ?region, llu_version = %resolved_version, "llu dryrun: logging in");
+    info!(
+        region = ?creds.region,
+        llu_version = %resolved_version,
+        "llu dryrun: logging in"
+    );
     let tokens = client.login(&creds).await?;
-    info!("llu dryrun: login ok");
+    let region = tokens.region;
+    info!(region = ?region, "llu dryrun: login ok");
 
     let connections = client.connections(&tokens, region).await?;
     if connections.is_empty() {
@@ -641,6 +649,7 @@ async fn poll_loop_single(
         .collect();
     let source_id = source.id().as_str().to_string();
     let sink_timeout = sink_push_timeout(interval);
+    let source_timeout = source_fetch_timeout(interval);
     let poll_interval_secs = interval.as_secs();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -665,7 +674,7 @@ async fn poll_loop_single(
         // Record attempt timestamp before the fetch.
         last_poll_attempt_at = Some(gluco_hub_core::Timestamp::now());
 
-        let fetch_result = tokio::time::timeout(sink_timeout, source.fetch_latest()).await;
+        let fetch_result = tokio::time::timeout(source_timeout, source.fetch_latest()).await;
         match fetch_result {
             Err(_elapsed) => {
                 ::metrics::counter!(
@@ -676,7 +685,7 @@ async fn poll_loop_single(
                 warn!(
                     source = %name,
                     source_id = %source_id,
-                    timeout_secs = sink_timeout.as_secs(),
+                    timeout_secs = source_timeout.as_secs(),
                     "source fetch timed out",
                 );
                 last_poll_failed_at = Some(gluco_hub_core::Timestamp::now());
@@ -787,6 +796,15 @@ async fn poll_loop_single(
 /// at 20 s so a stuck sink can't starve the next tick.
 fn sink_push_timeout(interval: Duration) -> Duration {
     interval.min(Duration::from_secs(20))
+}
+
+/// Source fetch timeout: covers LLU's 30 s request timeout and 429
+/// Retry-After waits (3 attempts, up to 300 s each) instead of cutting the
+/// fetch off at the sink push cap.
+const SOURCE_FETCH_TIMEOUT: Duration = Duration::from_secs(900);
+
+fn source_fetch_timeout(interval: Duration) -> Duration {
+    interval.max(SOURCE_FETCH_TIMEOUT)
 }
 
 /// Push `batch` to every sink concurrently, with a per-sink timeout.
@@ -1270,6 +1288,67 @@ mod tests {
             sink_push_timeout(Duration::from_secs(5)),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn source_fetch_timeout_covers_llu_retries() {
+        // One retried LLU request: 3 attempts * 30 s + 2 waits * 300 s.
+        assert!(source_fetch_timeout(Duration::from_secs(30)) >= Duration::from_secs(690));
+        assert!(
+            source_fetch_timeout(Duration::from_secs(60))
+                > sink_push_timeout(Duration::from_secs(60))
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_loop_source_timeout_is_not_capped_by_sink_timeout() {
+        struct SlowSource {
+            id: SourceId,
+        }
+        #[async_trait::async_trait]
+        impl Source for SlowSource {
+            fn id(&self) -> &SourceId {
+                &self.id
+            }
+            async fn fetch_latest(&self) -> Result<Vec<Reading>, CoreError> {
+                // Longer than the 10 ms interval/sink cap, well under the
+                // source fetch timeout.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(vec![one_reading()])
+            }
+        }
+        let source: Arc<dyn Source> = Arc::new(SlowSource {
+            id: SourceId::new("llu").unwrap(),
+        });
+        let cache = ReadingCache::new();
+        let (tx, rx) = tokio::sync::watch::channel(poll_status::PollStatus::default());
+        let (clock_tx, _clock_rx) = tokio::sync::broadcast::channel(16);
+        let clock_sink = api::ClockSink {
+            tx: std::sync::Arc::new(clock_tx),
+            history: api::new_history(),
+        };
+        let handle = tokio::spawn(poll_loop_single(
+            "default".to_string(),
+            source,
+            Some(cache),
+            Vec::new(),
+            Duration::from_millis(10),
+            None,
+            std::sync::Arc::new(tx),
+            clock_sink,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if rx.borrow().last_successful_reading_at.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                handle.abort();
+                panic!("slow source fetch was cancelled by the sink timeout");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.abort();
     }
 
     /// `scripts/llu-dryrun.sh` documents these exit codes — keep them

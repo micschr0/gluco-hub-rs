@@ -45,6 +45,9 @@ pub struct LluTokens {
     /// Wall-clock expiry of `bearer`. Computed from the server-provided
     /// `expires` field (Unix seconds) at login time.
     pub expires_at: SystemTime,
+    /// Region resolved by login (after following a region redirect), used
+    /// for every follow-up API call with this token.
+    pub region: Region,
 }
 
 impl std::fmt::Debug for LluTokens {
@@ -54,6 +57,7 @@ impl std::fmt::Debug for LluTokens {
             .field("bearer", &"<redacted>")
             .field("account_id_prefix", &prefix)
             .field("expires_at", &self.expires_at)
+            .field("region", &self.region)
             .finish()
     }
 }
@@ -80,6 +84,10 @@ pub fn account_id_hash(user_id: &str) -> String {
     out
 }
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ATTEMPTS: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 300;
+
 /// One-stop client for the LibreLink Up surface used by the bridge:
 /// auth, connections list, and per-patient graph. Each method is a thin
 /// HTTP call — token caching and 401 retry live one layer up in
@@ -88,6 +96,8 @@ pub fn account_id_hash(user_id: &str) -> String {
 pub struct LluAuthClient {
     http: reqwest::Client,
     base_url_override: Option<String>,
+    #[cfg(test)]
+    region_urls: Vec<(Region, String)>,
     version: String,
 }
 
@@ -99,13 +109,18 @@ impl LluAuthClient {
         // already hardcoded to `https://`, and forbidding http here would
         // break the wiremock-based test suite without adding any real
         // protection on top of the hardcoded URLs.
+        // Never follow redirects: a 307/308 could forward the login body
+        // (email/password) to another host.
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(LluError::from)?;
         Ok(Self {
             http,
             base_url_override: None,
+            #[cfg(test)]
+            region_urls: Vec::new(),
             version: DEFAULT_LLU_VERSION.to_string(),
         })
     }
@@ -128,7 +143,19 @@ impl LluAuthClient {
         self
     }
 
+    /// Route one region to a distinct test server so region redirects can
+    /// be verified against separate endpoints.
+    #[cfg(test)]
+    pub fn with_region_base_url(mut self, region: Region, base_url: impl Into<String>) -> Self {
+        self.region_urls.push((region, base_url.into()));
+        self
+    }
+
     fn base_url_for(&self, region: Region) -> String {
+        #[cfg(test)]
+        if let Some((_, url)) = self.region_urls.iter().find(|(r, _)| *r == region) {
+            return url.clone();
+        }
         self.base_url_override
             .clone()
             .unwrap_or_else(|| region.base_url())
@@ -158,7 +185,6 @@ impl LluAuthClient {
         req: reqwest::RequestBuilder,
         label: &'static str,
     ) -> Result<reqwest::Response, LluError> {
-        const MAX_ATTEMPTS: u32 = 3;
         let mut last_retry_after: u64 = 5;
         for attempt in 0..MAX_ATTEMPTS {
             let resp = req
@@ -166,6 +192,11 @@ impl LluAuthClient {
                 .ok_or_else(|| LluError::Transport("request not cloneable".into()))?
                 .send()
                 .await?;
+            if resp.status().is_redirection() {
+                return Err(LluError::Protocol {
+                    reason: format!("unexpected HTTP {} redirect", resp.status().as_u16()),
+                });
+            }
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 last_retry_after = resp
                     .headers()
@@ -173,7 +204,10 @@ impl LluAuthClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(5)
-                    .min(300);
+                    .min(MAX_RETRY_AFTER_SECS);
+                if attempt + 1 == MAX_ATTEMPTS {
+                    break;
+                }
                 warn!(
                     attempt = attempt + 1,
                     retry_after = last_retry_after,
@@ -225,6 +259,7 @@ impl LluAuthClient {
                 bearer: SecretString::from(password.to_string()),
                 account_id_hash,
                 expires_at,
+                region: creds.region,
             });
         }
 
@@ -288,7 +323,7 @@ impl LluAuthClient {
                             status: envelope.status,
                         });
                     }
-                    return Ok(build_tokens(auth_ticket, &user.id));
+                    return Ok(build_tokens(auth_ticket, &user.id, current_region));
                 }
                 LoginData::Empty {} => {
                     if envelope.status == 2 {
@@ -416,7 +451,7 @@ fn log_protocol_failure(
     );
 }
 
-fn build_tokens(ticket: AuthTicket, user_id: &str) -> LluTokens {
+fn build_tokens(ticket: AuthTicket, user_id: &str, region: Region) -> LluTokens {
     let expires_at = UNIX_EPOCH
         .checked_add(Duration::from_secs(ticket.expires))
         .unwrap_or(SystemTime::now());
@@ -424,6 +459,7 @@ fn build_tokens(ticket: AuthTicket, user_id: &str) -> LluTokens {
         bearer: SecretString::from(ticket.token),
         account_id_hash: account_id_hash(user_id),
         expires_at,
+        region,
     }
 }
 
@@ -547,6 +583,7 @@ mod tests {
             bearer: SecretString::from("supersecret".to_string()),
             account_id_hash: "abcdef0123456789".to_string(),
             expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            region: Region::Eu,
         };
         let dump = format!("{:?}", tokens);
         assert!(!dump.contains("supersecret"));
@@ -560,6 +597,7 @@ mod tests {
             bearer: SecretString::from("x".to_string()),
             account_id_hash: "h".to_string(),
             expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_059),
+            region: Region::Eu,
         };
         assert!(!tokens.is_expired(now, Duration::from_secs(30)));
         assert!(tokens.is_expired(now, Duration::from_secs(60)));
@@ -686,6 +724,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_follows_region_redirect_to_distinct_endpoint() {
+        let eu = MockServer::start().await;
+        let us = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": 0,
+                "data": { "redirect": true, "region": "US" }
+            })))
+            .mount(&eu)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": 0,
+                "data": {
+                    "authTicket": { "token": "tok-us", "expires": 1u64, "duration": 0u64 },
+                    "user": { "id": "u" }
+                }
+            })))
+            .mount(&us)
+            .await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_region_base_url(Region::Eu, eu.uri())
+            .with_region_base_url(Region::Us, us.uri());
+        let tokens = client.login(&creds(Region::Eu)).await.expect("login");
+        assert_eq!(tokens.bearer.expose_secret(), "tok-us");
+        assert_eq!(tokens.region, Region::Us);
+        assert_eq!(eu.received_requests().await.expect("requests").len(), 1);
+        assert_eq!(us.received_requests().await.expect("requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_rejects_302_without_following() {
+        let server = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/llu/auth/login", target.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_base_url(server.uri());
+        let err = client.login(&creds(Region::Eu)).await.unwrap_err();
+        assert!(matches!(err, LluError::Protocol { .. }), "got: {err:?}");
+        assert!(
+            target
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty(),
+            "302 target must not receive any request"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_rejects_cross_host_307_without_forwarding_body() {
+        let server = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/llu/auth/login", target.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_base_url(server.uri());
+        let err = client.login(&creds(Region::Eu)).await.unwrap_err();
+        assert!(matches!(err, LluError::Protocol { .. }), "got: {err:?}");
+        assert!(
+            target
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty(),
+            "cross-host 307 must not forward credentials/body"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_retries_429_without_sleeping_after_final_attempt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "300"))
+            .mount(&server)
+            .await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_base_url(server.uri());
+        let err = tokio::time::timeout(Duration::from_secs(2), client.login(&creds(Region::Eu)))
+            .await
+            .expect("must return immediately after final 429")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LluError::RateLimited {
+                    retry_after_secs: 300
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(server.received_requests().await.expect("requests").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn login_retries_429_then_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/llu/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": 0,
+                "data": {
+                    "authTicket": { "token": "tok-after-429", "expires": 1u64, "duration": 0u64 },
+                    "user": { "id": "u" }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = LluAuthClient::new()
+            .expect("client")
+            .with_base_url(server.uri());
+        let tokens = client.login(&creds(Region::Eu)).await.expect("login");
+        assert_eq!(tokens.bearer.expose_secret(), "tok-after-429");
+        assert_eq!(server.received_requests().await.expect("requests").len(), 2);
+    }
+
+    #[tokio::test]
     async fn login_breaks_redirect_loop() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -709,6 +901,7 @@ mod tests {
             bearer: SecretString::from("test-bearer".to_string()),
             account_id_hash: account_id_hash("user-1"),
             expires_at: UNIX_EPOCH + Duration::from_secs(9_999_999_999),
+            region: Region::Eu,
         }
     }
 
