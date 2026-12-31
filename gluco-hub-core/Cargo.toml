@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Domain types and traits for gluco-hub-rs."
 # Internal library crate for the workspace binary — never published to crates.io.
 publish = false
