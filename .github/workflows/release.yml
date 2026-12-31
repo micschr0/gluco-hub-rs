@@ -8,7 +8,6 @@ name: Release
 #       (e.g. 2026.510.0-rc.1; :latest and floating-version tags stay
 #        on the prior final release)
 #   - final tag (no -) → :X.Y.Z, :X.Y, :X, :latest, :stable, :sha-<short>
-#   - pull_request         → build-only verification on both arches (no push)
 #   - workflow_dispatch    → manual republish
 #
 # Architecture: separate native-runner jobs per platform (amd64 on
@@ -26,11 +25,10 @@ on:
   workflow_dispatch:
 
 # Don't cancel a release in flight if a newer commit lands — the
-# in-flight build might be the one a user is about to pull. PRs are
-# safe to cancel on rebase.
+# in-flight build might be the one a user is about to pull.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -39,9 +37,7 @@ env:
 # Deny-all by default. Each job below opts into the narrowest token scope
 # it needs — `build` only `packages: write` for digest push, `merge` adds
 # `id-token: write` for cosign keyless OIDC and `attestations: write` for
-# the SLSA build-provenance attestation. PR runs gate the actual push via
-# `if:` on the step, so even though the build job has `packages: write`,
-# nothing exercises it on `pull_request`.
+# the SLSA build-provenance attestation.
 permissions: {}
 
 jobs:
@@ -51,7 +47,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write       # push image layers by digest (no-op on PRs)
+      packages: write       # push image layers by digest
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +77,6 @@ jobs:
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -112,31 +107,24 @@ jobs:
           # Per-platform cache scope so the two matrix jobs don't evict
           # each other.
           cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
-          # PR builds read the cache but must not write it — prevents a
-          # malicious PR from poisoning the cache used by trusted builds.
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}', env.PLATFORM_PAIR) || '' }}
-          # PRs build but don't push. Non-PR runs push by digest only —
-          # the merge job assembles the multi-arch manifest with proper
-          # tags. `name-canonical=true` ensures the digest is recorded
-          # against the canonical image name.
-          outputs: |
-            ${{ github.event_name == 'pull_request'
-              && 'type=cacheonly'
-              || format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, env.IMAGE_NAME) }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
+          # Per-platform builds push by digest only — the merge job
+          # assembles the multi-arch manifest with proper tags.
+          # `name-canonical=true` ensures the digest is recorded against
+          # the canonical image name.
+          outputs: "type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
           # Provenance default for public repos is mode=max since
           # build-push-action v6 — leaving implicit. SBOM must be opted
           # into explicitly.
           sbom: true
 
       - name: Export digest
-        if: github.event_name != 'pull_request'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ env.PLATFORM_PAIR }}
@@ -147,7 +135,6 @@ jobs:
   scan:
     name: Container CVE scan (${{ matrix.platform }})
     needs: [build]
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -215,7 +202,6 @@ jobs:
 
   merge:
     name: merge & publish manifest
-    if: github.event_name != 'pull_request'
     # Gate on the CVE scan too — no manifest is published unless the
     # Grype scan passed.
     needs: [build, scan]
