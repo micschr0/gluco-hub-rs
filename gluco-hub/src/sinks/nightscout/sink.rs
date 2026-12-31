@@ -152,27 +152,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_errors_then_201_drain_dlq_backlog() {
+    async fn three_403_auth_errors_then_201_drain_dlq_backlog() {
         use crate::dlq::DlqSink;
         use gluco_hub_core::Sink as _;
         use std::sync::Arc;
         let server = MockServer::start().await;
+        // Seed the DLQ backlog with a retryable 503 (client retries twice,
+        // so three POSTs consume this mock), then three consecutive 403s.
+        // On unfixed main 403 maps to fatal NS003 and parks the backlog on
+        // the third poll; fixed code maps it to retryable NS006.
         Mock::given(method("POST"))
             .and(path("/api/v1/entries"))
-            .respond_with(ResponseTemplate::new(401))
-            .up_to_n_times(1)
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(3)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v1/entries"))
             .respond_with(ResponseTemplate::new(403))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/entries"))
-            .respond_with(ResponseTemplate::new(401))
-            .up_to_n_times(1)
+            .up_to_n_times(3)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -189,16 +187,19 @@ mod tests {
             reading_at(1_700_000_300, 110.0),
         ];
 
-        // Cycle 1: 401 is retryable, so the batch is queued in the DLQ.
+        // Cycle 1: retryable 503 queues the batch in the DLQ.
         assert!(dlq.push(&batch).await.is_err());
         assert_eq!(dlq.current_size().await, 2);
-        // Cycles 2-3: 403 then 401 keep the backlog queued, never poisoned.
-        for _ in 0..2 {
-            assert!(dlq.push(&[]).await.is_err());
-            assert_eq!(dlq.current_size().await, 2);
-            assert!(!dir.path().join("dlq/nightscout.poison.jsonl").exists());
+        // Cycles 2-4: three consecutive 403s keep the backlog queued.
+        for attempt in 1..=3 {
+            assert!(dlq.push(&[]).await.is_err(), "403 attempt {attempt}");
+            assert_eq!(dlq.current_size().await, 2, "403 attempt {attempt}");
+            assert!(
+                !dir.path().join("dlq/nightscout.poison.jsonl").exists(),
+                "403 attempt {attempt}"
+            );
         }
-        // Cycle 4: 201 drains everything.
+        // Cycle 5: 201 drains everything.
         dlq.push(&[]).await.unwrap();
         assert_eq!(dlq.current_size().await, 0);
         assert!(!dir.path().join("dlq/nightscout.poison.jsonl").exists());
@@ -209,8 +210,8 @@ mod tests {
             .into_iter()
             .filter(|r| r.method.as_str() == "POST")
             .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 4, "401, 403, 401, 201");
-        let last_body: serde_json::Value = serde_json::from_slice(&posts[3].body).unwrap();
+        assert_eq!(posts.len(), 7, "3x503 retries + 3x403 + 201");
+        let last_body: serde_json::Value = serde_json::from_slice(&posts[6].body).unwrap();
         assert_eq!(last_body.as_array().unwrap().len(), 2);
     }
 

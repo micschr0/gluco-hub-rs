@@ -1473,34 +1473,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_errors_are_retryable_and_do_not_poison_queue() {
+    async fn three_401_auth_errors_do_not_poison_queue_then_201_drains() {
         let dir = TempDir::new().unwrap();
+        // Results are popped from the END: NS002, NS002, NS002, then Ok.
+        let unauthorized = || {
+            Err(CoreError::Sink {
+                message: "[NS002] unauthorized".into(),
+            })
+        };
         let inner = ScriptedSink::new(
             "ns",
-            vec![
-                Ok(()),
-                Err(CoreError::Sink {
-                    message: "[NS006] forbidden".into(),
-                }),
-                Err(CoreError::Sink {
-                    message: "[NS002] unauthorized".into(),
-                }),
-                Err(CoreError::Sink {
-                    message: "[NS006] forbidden".into(),
-                }),
-            ],
+            vec![Ok(()), unauthorized(), unauthorized(), unauthorized()],
         );
         let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
-        // First 401-like failure enqueues the batch; the next two auth
-        // failures keep it queued instead of poisoning it.
-        assert!(dlq.push(&[reading_at(100), reading_at(200)]).await.is_err());
-        for _ in 0..2 {
-            assert!(dlq.push(&[]).await.is_err());
-            assert_eq!(dlq.current_size().await, 2);
+        // Three consecutive 401s are retryable: the batch stays queued and
+        // is never poisoned, then the next healthy push drains it.
+        for attempt in 1..=3 {
+            let result = if attempt == 1 {
+                dlq.push(&[reading_at(100), reading_at(200)]).await
+            } else {
+                dlq.push(&[]).await
+            };
+            assert!(result.is_err(), "attempt {attempt}");
+            assert_eq!(dlq.current_size().await, 2, "attempt {attempt}");
+            assert!(!dir.path().join("dlq/ns.poison.jsonl").exists());
         }
-        assert!(!dir.path().join("dlq/ns.poison.jsonl").exists());
         dlq.push(&[]).await.unwrap();
         assert_eq!(dlq.current_size().await, 0);
+        let last = inner.pushes().pop().unwrap();
+        assert_eq!(last.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn three_403_ns006_auth_errors_do_not_poison_queue_then_201_drains() {
+        let dir = TempDir::new().unwrap();
+        // Results are popped from the END: NS006, NS006, NS006, then Ok.
+        let forbidden = || {
+            Err(CoreError::Sink {
+                message: "[NS006] forbidden".into(),
+            })
+        };
+        let inner = ScriptedSink::new("ns", vec![Ok(()), forbidden(), forbidden(), forbidden()]);
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
+        for attempt in 1..=3 {
+            let result = if attempt == 1 {
+                dlq.push(&[reading_at(100), reading_at(200)]).await
+            } else {
+                dlq.push(&[]).await
+            };
+            assert!(result.is_err(), "attempt {attempt}");
+            assert_eq!(dlq.current_size().await, 2, "attempt {attempt}");
+            assert!(!dir.path().join("dlq/ns.poison.jsonl").exists());
+        }
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        let last = inner.pushes().pop().unwrap();
+        assert_eq!(last.len(), 2);
     }
 
     #[cfg(unix)]
