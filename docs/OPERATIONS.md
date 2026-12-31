@@ -27,13 +27,14 @@ for use without a compiled binary.
 | Path              | Method | Auth            | Response                                     |
 | ----------------- | ------ | --------------- | -------------------------------------------- |
 | `/healthz`        | GET    | public          | `{"status":"ok","version":"…"}`              |
-| `/metrics`        | GET    | optional Bearer | Operational Prometheus metrics (v0.0.4) |
+| `/metrics`        | GET    | optional Bearer | Operational Prometheus metrics |
 | `/glucose/latest` | GET    | optional Bearer | latest cached reading or `503` + `API001`    |
+| `/api/v1/status`  | GET    | public          | poll/MQTT/DLQ status snapshot (`v:1`); `503 {"error":"no_reading_yet"}` before the first reading; `Cache-Control: no-store` |
 | `/clock/state`, `/clock/history`, `/clock/events` | GET | optional Bearer or Clock View cookie | Clock View JSON snapshot / history / SSE stream |
 | `/clock/session`  | GET    | optional Bearer (header or one-time `?token=`) or Clock View cookie | mints/renews the Clock View cookie; `303` to `../clock` on exchange, `204` on renewal |
 | `/clock`, `/`     | GET    | public          | Clock View HTML shell; mints a cookie when the Bearer header is present |
 
-Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires auth on `/metrics`, `/glucose/*`, and the Clock View data routes. `/healthz` remains public. The Clock View HTML shell stays public because Home Assistant Ingress cannot attach an `Authorization` header to page navigation; it embeds display config only, never a reading or the configured bearer token.
+Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` requires auth on `/metrics`, `/glucose/*`, and the Clock View data routes. `/healthz`, `/api/v1/status`, and the Clock View HTML shell remain public. The Clock View HTML shell stays public because Home Assistant Ingress cannot attach an `Authorization` header to page navigation; it embeds display config only, never a reading or the configured bearer token.
 
 With multiple configured sources, the lexicographically first source name
 supplies the HTTP reading, Clock View and poll status. Outputs to sinks still
@@ -110,13 +111,13 @@ Requires `--features sink-mqtt` and a `[sink.mqtt]` config block.
 
 | Topic              | Retained | Payload                                                    |
 | ------------------ | :------: | ---------------------------------------------------------- |
-| `<prefix>/glucose` | No       | `{"v":1,"glucose_mgdl":…,"trend":…,"timestamp_utc":…}`    |
-| `<prefix>/_health` | Yes      | `{"online":true}` · LWT: `{"online":false}`                |
-| `<prefix>/_stats`  | No       | periodic stats payload                                     |
+| `<prefix>/glucose` | No       | `{"v":1,"ts":<unix-ms>,"mgdl":<float>,"mmol":<float>,"trend":"Flat","source":"llu","patient":"…"}` |
+| `<prefix>/_health` | Yes      | `{"online":true,"v":1}` · LWT: `{"online":false,"v":1}`    |
+| `<prefix>/_stats`  | Yes      | `{"v":1,"uptime_secs":…,"publishes_total":…,"publish_errors_total":…,"connects_total":…,"last_publish_ts_ms":…,"last_connect_ts_ms":…}` — refreshed every `stats_interval_secs` (default 60) |
 
-`<prefix>` is `topic_prefix` from `[sink.mqtt]` (e.g. `gluco-hub/gluco-hub-1`).
+`<prefix>` is `topic_prefix` from `[sink.mqtt]` (e.g. `gluco-hub/gluco-hub-1`). `patient` is omitted from `<prefix>/glucose` when `include_patient_id = false` (default `true`); `mmol` is derived from `mgdl` and rounded to one decimal. The optional `_stats` timestamps are omitted until the first matching event. Glucose publishes use the configured `qos` (default `1`); `_health`, `_stats`, and HA discovery configs publish retained at QoS 1.
 
-Home Assistant auto-discovery via MQTT is planned for V3.
+**Home Assistant MQTT auto-discovery.** Set `discovery_enabled = true` in `[sink.mqtt]` (default `false`). After each ConnAck the sink publishes two retained config messages on `<discovery_prefix>/sensor/gluco_hub_<client_id>_glucose/config` and `<discovery_prefix>/sensor/gluco_hub_<client_id>_trend/config` (default `discovery_prefix = "homeassistant"`). The glucose entity reads `value_json.mgdl` (or `value_json.mmol` with `discovery_unit = "mmol"`); the trend entity is an enum sensor reading `value_json.trend`. Both share the glucose state topic, the `_health` availability topic, and one device; `device_name` overrides the default `Gluco Hub (<client_id>)`.
 
 ---
 
@@ -132,6 +133,13 @@ Exported on `/metrics`:
 | `cgm_sink_push_success_total`    | counter    | `sink`                      |
 | `cgm_sink_push_errors_total`     | counter    | `sink`, `error_code`        |
 | `cgm_sink_post_retry_total`      | counter    | `sink`, `attempt`           |
+| `cgm_sink_filtered_total`        | counter    | `sink`                      |
+| `cgm_sink_replayed_total`        | counter    | `sink`                      |
+| `cgm_dlq_size`                   | gauge      | `sink`                      |
+| `cgm_dlq_enqueued_total`         | counter    | `sink`                      |
+| `cgm_dlq_drained_total`          | counter    | `sink`                      |
+| `cgm_dlq_evicted_total`          | counter    | `sink`                      |
+| `cgm_dlq_poisoned_total`         | counter    | `sink`                      |
 | `gluco_hub_build_info`          | gauge (=1) | `version`, `git_sha`, `features` |
 
 Stable error-code prefixes (`CORE0xx`, `CFG0xx`, `API0xx`, `LLU0xx`, `NS0xx`, `AUTH0xx`, `MQTT0xx`) appear as metric labels and in JSON log fields so dashboards can use grep-clean rules across versions.
@@ -188,9 +196,9 @@ readinessProbe:
 ```mermaid
 graph TB
     subgraph "Dockerfile — 4-stage cargo-chef build"
-        S1["Stage 1 · chef\nrust:1.101.0-bookworm\ncmake · cargo-chef"]
+        S1["Stage 1 · chef\nrust:1.101.0-bookworm\ncmake · cargo-chef · cargo-auditable"]
         S2["Stage 2 · planner\nmanifests + stubs\n→ recipe.json"]
-        S3["Stage 3 · build\ncargo chef cook (deps)\n→ cargo build --release"]
+        S3["Stage 3 · build\ncargo chef cook (deps)\n→ cargo auditable build --release"]
         S4["Stage 4 · runtime\ndistroless/cc-debian13:nonroot\nuid 65532 · no shell"]
         S1 --> S2 --> S3 --> S4
     end
@@ -230,9 +238,10 @@ Local builds can target one platform with `docker buildx build --platform linux/
 
 ### Dead-letter queue (V3)
 
-Failed sink pushes are persisted to `<state_dir>/dlq/<sink>.jsonl` (one
-JSON-encoded `Reading` per line). On the next successful push the file
-is deleted and the readings drained to the sink.
+Failed sink pushes are persisted to `<state_dir>/dlq/<sink>.jsonl` (or
+`<sink>-source-<hex-source-name>.jsonl` for a per-source MQTT sink), one
+JSON-encoded `Reading` per line. On the next successful push the file is
+deleted and the readings are drained to the sink in chunks of at most 500.
 
 MQTT QoS 1 waits for the matching `PUBACK`; QoS 2 waits for `PUBCOMP`.
 QoS 0 has no broker acknowledgement and completes after the client sends the
@@ -241,9 +250,8 @@ retry. Delivery can repeat when the broker accepted a reading but its
 acknowledgement never reached the service.
 
 Inspect: `wc -l ./state/dlq/*.jsonl` (counts pending readings per sink).
-Metrics: `cgm_dlq_size{sink=...}` (current size), `cgm_dlq_enqueued_total`
-+ `cgm_dlq_drained_total` + `cgm_dlq_evicted_total` +
-`cgm_dlq_poisoned_total` (counters).
+Metrics: the `cgm_dlq_*` counters and `cgm_dlq_size` gauge in the
+[metrics table](#metrics).
 
 Nightscout auth failures (`[NS002]`/`[NS006]`) are retryable: the queue
 keeps draining once credentials/permissions are fixed. A fatal payload
@@ -264,25 +272,19 @@ or accept that DLQ contents reset on each container recreation.
 
 ### GHCR storage hygiene
 
-Every push to `main` or a `v*` tag publishes a multi-arch
-manifest list plus its underlying per-arch image manifests. GHCR shows
-the per-arch manifests as separate "package versions"; over time these
-accumulate as untagged digests even after the named tag has rolled
-forward.
+Every push to `main` or a numeric CalVer tag (`YYYY.MDD.PATCH`, matching
+`[0-9][0-9][0-9][0-9].[0-9]*.[0-9]*`; plain tags without a `v` prefix)
+publishes a multi-arch manifest list plus its underlying per-arch image
+manifests. GHCR shows the per-arch manifests as separate "package
+versions"; over time these accumulate as untagged digests even after the
+named tag has rolled forward.
 
-Two recommended cleanup mechanisms:
+**GHCR retention policy** (UI-only, one-time). Open the package
+settings (`github.com/users/<owner>/packages/container/gluco-hub/settings`),
+under "Manage retention" enable a rule like "delete untagged
+versions older than 30 days". GitHub enforces it automatically.
 
-1. **GHCR retention policy** (UI-only, one-time). Open the package
-   settings (`github.com/users/<owner>/packages/container/gluco-hub/settings`),
-   under "Manage retention" enable a rule like "delete untagged
-   versions older than 30 days". GitHub enforces it automatically.
-
-2. **Scheduled `actions/delete-package-versions` workflow** for
-   commit-snapshot tags (`:sha-<short>`). Old commit pins from merged
-   feature branches are rarely worth keeping forever — a monthly job
-   that prunes `sha-` tags older than 90 days keeps the registry trim
-   without breaking the immutable-pin promise for recent work.
-
+There is no scheduled package-cleanup workflow in this repository.
 Manual cleanup (the rare nuclear option) needs the `delete:packages`
 scope on a personal access token plus careful selection to avoid
 deleting per-arch manifests still referenced by current tags — see
@@ -312,12 +314,13 @@ Full error-code reference: [`docs/ARCHITECTURE.md#error-code-namespaces`](./ARCH
 
 ## Supply chain
 
-`cargo deny check` enforces the policy in [`deny.toml`](../deny.toml):
+`cargo deny check` enforces the policy in [`deny.toml`](../deny.toml) across
+all features (`[graph] all-features = true`):
 
-- **licenses** — explicit allow-list (MIT, Apache-2.0, BSD-2/3, ISC, MPL-2.0, Zlib, CC0-1.0, Unicode-3.0/DFS-2016, CDLA-Permissive-2.0).
-- **bans** — `openssl`, `openssl-sys`, `native-tls`, `git2` denied (rustls only).
+- **licenses** — explicit allow-list (AGPL-3.0-or-later for the workspace, MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2/3, ISC, Unicode-3.0, Zlib, CC0-1.0, CDLA-Permissive-2.0).
+- **bans** — `openssl`, `openssl-sys`, `native-tls`, `git2` denied (rustls only); `rustls-webpki < 0.103.17` is restricted to the reviewed `rumqttc` wrapper, external wildcard deps fail, and multiple versions warn.
 - **sources** — only `crates.io`; git-deps and unknown registries fail.
-- **advisories** — yanked crates fail.
+- **advisories** — yanked crates fail; individual reviewed advisory exceptions in `deny.toml` are documented in [`docs/security/tls-advisories.md`](./security/tls-advisories.md).
 
 ```bash
 cargo install --locked cargo-deny
@@ -326,17 +329,113 @@ cargo deny check
 
 ---
 
-## Continuous integration
+## Releases, CI, and repository protections
 
-Workflows live in [`.github/workflows/`](../.github/workflows/): `ci.yml`, `deny.yml`, `release.yml`, `renovate.yml`. Validate any change with `actionlint .github/workflows/*.yml` before pushing.
+### Release process and image tags
 
-- **`ci.yml`** — `fmt` / `clippy` / `test` / release `build` on main pushes and every PR. PRs also build the complete runtime container without publishing. Container-backed integration tests run for PRs targeting `main`; stacked feature PRs retain the lighter checks. Cache saves only on `main`.
-- **`deny.yml`** — `cargo deny --all-features` on main pushes, PRs targeting `main`, and the daily advisory cron. The dependency policy in `deny.toml` applies unchanged.
-- **`renovate.json`** — dependency PRs target `main`, including lock-file maintenance, with Renovate automerge disabled. Dependency PRs go through the existing QA/review merge gate; green CI alone does not authorize a merge. Before merging, require successful `cargo deny check`, `container build (no push)` and `integration-tests (container-backed)` results alongside the existing checks, on the current PR head. A skipped integration job is not validation.
+`task release` runs the `cargo-release` version pinned in `Taskfile.yml`. It
+updates the workspace and member versions together, promotes the
+`## [Unreleased]` block in [`CHANGELOG.md`](../CHANGELOG.md), commits, creates
+a plain numeric CalVer tag (`YYYY.MDD.PATCH`, no `v` prefix; pre-releases use
+`-rc.N`, `-beta.N`, or `-alpha.N`), and pushes the commit and tag to `origin`.
+`task release:dry` previews without tagging or pushing, and `task release:patch`
+bumps PATCH for a same-day hotfix. This process does **not** create a GitHub
+Release; the git tag and CHANGELOG entry are the release record.
+
+[`release.yml`](../.github/workflows/release.yml) publishes the container image
+on:
+
+- **push to `main`** → `:main` and `:sha-<short>`
+- **push of a numeric tag** matching
+  `[0-9][0-9][0-9][0-9].[0-9]*.[0-9]*` (CalVer final or pre-release, no `v`
+  prefix) → final tags publish `:X.Y.Z`, `:X.Y`, `:X`, `:sha-<short>`, then
+  promote `:latest` and `:stable`; pre-release tags publish their full
+  pre-release version tag (for example `:X.Y.Z-rc.N`) and `:sha-<short>`, then
+  promote `:testing` while leaving `:latest` and floating version tags on the
+  prior final release
+- **`workflow_dispatch`** → manual build/republish on the selected ref (no new
+  version tag; `main` republishes `:main` and `:sha-<short>`)
+
+There is no `pull_request` trigger on `release.yml`; PRs verify the container
+without pushing in `ci.yml`. The `build` job runs native `linux/amd64` and
+`linux/arm64` runners and pushes each arch by digest with SBOM and provenance.
+The `scan` job pulls each digest and runs Grype with the `.grype.yaml` policy
+(fails on critical, uploads SARIF). The `merge` job requires both `build` and
+`scan`, assembles and pushes the multi-arch manifest list with its tags,
+inspects it, signs the digest keyless with cosign, attaches a SLSA
+build-provenance attestation, and promotes the release aliases.
+
+### Branch and tag protections
+
+Verified via the GitHub API on 2026-12-31:
+
+- **`main` branch protection** (classic branch protection): required status
+  checks are `rustfmt`, `clippy`, `test`, `MSRV (1.95)`, and `build release`
+  (5 checks; the branch does not have to be up to date). Required approving
+  reviews are 0 (solo-maintainer exception), with stale reviews dismissed and
+  conversation resolution required. Linear history is required; force pushes
+  and branch deletion are disabled; `enforce_admins` is off and required
+  signatures are off. Squash and rebase merges and auto-merge are enabled;
+  merge commits are disabled; branches are deleted on merge.
+- **Release tag ruleset 16200591** (`Release tags (v*.*.*, CalVer)`): active
+  tag ruleset blocking creation, deletion, update, and non-fast-forward
+  updates for `refs/tags/v*.*.*` and
+  `refs/tags/[0-9][0-9][0-9][0-9].[0-9][0-9][0-9][0-9].*`. Repository-role
+  bypass entries are configured. The numeric pattern requires four digits in
+  the second segment, so January–September tags with a three-digit MDD (for
+  example `2026.510.0`) do not currently match it.
+
+### GitHub security settings
+
+Verified via the GitHub API on 2026-12-31:
+
+- Secret scanning (provider patterns) and push protection are enabled.
+  Non-provider pattern scanning and validity checks are disabled and cannot be
+  enabled through the API for this repository (documented gap; enable them in
+  repository settings if available).
+- Dependabot alerts and Dependabot security updates are enabled. Dependency
+  updates are handled by Renovate with GitHub Actions pinned to commit SHAs.
+- The default `GITHUB_TOKEN` has read-only permissions, and GitHub Actions
+  cannot approve pull requests. CodeQL runs as a GitHub-managed workflow.
+
+### Workflows
+
+Workflows live in [`.github/workflows/`](../.github/workflows/): `ci.yml`,
+`deny.yml`, `release.yml`, `renovate.yml`. Validate any workflow change with
+`actionlint .github/workflows/*.yml` before pushing.
+
+- **`ci.yml`** — runs `rustfmt` (including the clean-git and task-doc scripts),
+  `clippy`, `test`, release `build`, `MSRV (1.95)`, the zizmor GitHub Actions
+  security scan, and the Chromium clock browser tests on `main` pushes and
+  every PR. PRs also run `dependency review`, build the complete runtime
+  container without publishing, and run container-backed integration tests for
+  PRs targeting `main`; stacked feature PRs retain the lighter checks. Cache
+  saves only on `main`.
+- **`deny.yml`** — `cargo deny --all-features` on `main` pushes, PRs targeting
+  `main`, and the daily advisory cron (06:00 UTC). The dependency policy in
+  `deny.toml` applies unchanged.
+- **`release.yml`** — release/image publishing described above.
+- **`renovate.yml`** — daily schedule (03:00 UTC) and manual
+  `workflow_dispatch`; runs Renovate with a GitHub App token and the
+  repository configuration from `renovate.json`.
+- **`renovate.json`** — dependency PRs target `main`, including lock-file
+  maintenance, with Renovate automerge disabled. Renovate tracks Cargo ranges
+  and `Cargo.lock`, Docker images/digests in `Dockerfile`,
+  `.github/workflows/ci.yml`, `gluco-hub/tests/fixtures/nightscout-compose.yml`,
+  and `compose.example.yml`, pinned GitHub Actions, and pinned Cargo tool
+  versions. Dependency PRs go through the existing QA/review merge gate; green
+  CI alone does not authorize a merge. Before merging, require successful
+  `cargo deny check`, `container build (no push)` and `integration-tests
+  (container-backed)` results alongside the existing checks, on the current PR
+  head. A skipped integration job is not validation.
 
 The container integration job temporarily uses `ubuntu-22.04`. The unchanged MongoDB 8.0.34 fixture refuses startup on the 7.0 kernels currently supplied by both Ubuntu 24.04 and 26.04 runners ([MongoDB kernel incompatibility](https://jira.mongodb.org/browse/SERVER-121912)); the 22.04 runner supplies kernel 6.8. Keep the fixture digest and failure gates intact. Move this job to a newer runner once the pinned MongoDB image supports its actual kernel, verified by the full container suite. Complete that migration before [GitHub removes the 22.04 runner on April 17, 2027](https://github.com/actions/runner-images/issues/14254); runner OS labels do not freeze kernel updates.
 
-Repository branch settings and the merge gate remain unchanged: work merges into `main`, and there is no promotion branch between review and `main`. Only existing main/tag triggers publish images. Renovate reads repository configuration from the default branch: the routing policy becomes active when this configuration reaches `main` through the normal merge.
+Work merges into `main`; there is no promotion branch between review and
+`main`. Only the existing `main` and numeric-tag triggers publish images.
+Renovate reads repository configuration from the default branch: the routing
+policy becomes active when this configuration reaches `main` through the
+normal merge.
 
 ```mermaid
 graph LR
