@@ -266,8 +266,17 @@ test('settings: unit toggle converts 120 to 6.7 mmol/L; localStorage has no PHI'
 
 test('eink: data-preset=eink set, opacity stays 1, stale-label element present', async ({ page }) => {
   const port = getServerPort();
+  const eventRequests = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/clock/events')) eventRequests.push(req.url());
+  });
   await page.goto(clockUrl(port, '', 'eink=1&lo=70&hi=180'));
   await waitForValueNotDashes(page);
+
+  // EventSource cannot set X-Gluco-Eink, so the e-ink flag must ride on the SSE
+  // query string for the server-side throttle to engage.
+  await expect.poll(() => eventRequests.length).toBeGreaterThan(0);
+  expect(new URL(eventRequests[0]).searchParams.get('eink')).toBe('1');
 
   // --- Assertion 4a: html element has data-preset="eink" ---
   const htmlEl = page.locator('html');
@@ -303,6 +312,108 @@ test('eink: data-preset=eink set, opacity stays 1, stale-label element present',
     path: path.join(ARTIFACTS_DIR, '06-eink.png'),
     fullPage: true,
   });
+});
+
+// ---------------------------------------------------------------------------
+// Test 4b: Custom thresholds — zone classification follows CFG.lo / CFG.hi
+// ---------------------------------------------------------------------------
+
+test('custom thresholds: zone classification follows lo/hi with fixed urgent bounds', async ({ page }) => {
+  const port = getServerPort();
+  await page.goto(clockUrl(port, '', 'lo=130&hi=220&unit=mgdl'));
+  await waitForValueNotDashes(page);
+
+  // Initial state value 120: below custom lo=130, but above the fixed 54 hypo cutoff.
+  await expect(page.locator('#sgv')).toHaveText('120', { timeout: 5000 });
+  await expect(page.locator('body')).toHaveClass(/zone-low/, { timeout: 3000 });
+
+  // 45 stays hypo regardless of custom thresholds (fixed 54 urgent bound).
+  await expect(page.locator('#sgv')).toHaveText('45', { timeout: 4000 });
+  await expect(page.locator('body')).toHaveClass(/zone-hypo/, { timeout: 3000 });
+
+  // 210 is in range under custom hi=220 (the old hardcoded 180 would say high).
+  await expect(page.locator('#sgv')).toHaveText('210', { timeout: 4000 });
+  await expect(page.locator('body')).toHaveClass(/zone-inrange/, { timeout: 3000 });
+});
+
+// ---------------------------------------------------------------------------
+// Test 4c: Reversed thresholds — page and state reject lo >= hi with 400
+// ---------------------------------------------------------------------------
+
+test('reversed thresholds: clock page and state reject lo >= hi with 400', async ({ page }) => {
+  const port = getServerPort();
+  const pageResponse = await page.goto(clockUrl(port, '', 'lo=180&hi=70'));
+  expect(pageResponse.status()).toBe(400);
+  expect((await pageResponse.json()).error).toContain('must be less than');
+
+  const stateResponse = await page.request.get(clockUrl(port, '/state', 'lo=180&hi=70'));
+  expect(stateResponse.status()).toBe(400);
+  expect((await stateResponse.json()).error).toContain('must be less than');
+});
+
+// ---------------------------------------------------------------------------
+// Test 4d: History dedupe — history/state overlap and repeated SSE timestamps
+// ---------------------------------------------------------------------------
+
+test('history dedupe: history+state overlap and repeated SSE timestamps stay unique', async ({ page }) => {
+  const { server, port, control } = await createMockServer(0, { autoEvents: false });
+  try {
+    const stateRespPromise = page.waitForResponse(
+      (r) => r.url().includes('/clock/state') && r.status() === 200
+    );
+    const historyRespPromise = page.waitForResponse(
+      (r) => r.url().includes('/clock/history') && r.status() === 200
+    );
+    await page.goto(clockUrl(port, '', 'lo=70&hi=180&unit=mgdl'));
+    const stateJson = await (await stateRespPromise).json();
+    await historyRespPromise;
+    await waitForValueNotDashes(page);
+    await expect(page.locator('#sgv')).toHaveText('120', { timeout: 5000 });
+    await page.waitForTimeout(200);
+
+    const openAndCountPoints = async () => {
+      await page.click('body', { position: { x: 200, y: 200 } });
+      await expect(page.locator('#detail-overlay')).toHaveClass(/visible/, { timeout: 3000 });
+      const attr = await page.locator('#sparkline-svg polyline').getAttribute('points');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#detail-overlay')).not.toHaveClass(/visible/);
+      return attr.trim().split(/\s+/).length;
+    };
+
+    // The 20 history points include the same newest timestamp as /clock/state;
+    // applying state must not append a 21st duplicate.
+    expect(await openAndCountPoints()).toBe(20);
+
+    await expect.poll(() => control.sseClients.size).toBe(1);
+    const duplicateReading = {
+      value: 120,
+      unit: 'mgdl',
+      trend: 4,
+      trend_label: 'stable',
+      delta: 5,
+      timestamp_ms: stateJson.timestamp_ms,
+      zone: 'in_range',
+    };
+
+    // An SSE reading at or before the last history timestamp is ignored.
+    control.emitReading(duplicateReading);
+    await page.waitForTimeout(200);
+    expect(await openAndCountPoints()).toBe(20);
+
+    // A newer timestamp appends once; replaying that timestamp adds nothing.
+    const newerReading = {
+      ...duplicateReading,
+      value: 130,
+      timestamp_ms: stateJson.timestamp_ms + 60_000,
+    };
+    control.emitReading(newerReading);
+    await expect(page.locator('#sgv')).toHaveText('130', { timeout: 3000 });
+    control.emitReading(newerReading);
+    await page.waitForTimeout(200);
+    expect(await openAndCountPoints()).toBe(21);
+  } finally {
+    await closeMockServer(server, control);
+  }
 });
 
 // ---------------------------------------------------------------------------
