@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use ::config::{Config as ConfigBuilder, Environment, File, FileFormat};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use thiserror::Error;
+use url::{Host, Url};
 use validator::{Validate, ValidationError};
 
 /// Top-level application configuration.
@@ -135,6 +136,7 @@ pub struct PollerConfig {
 /// feature on the binary; deserialisation always parses every block but
 /// `build_default_source` only honours the ones whose feature is enabled.
 #[derive(Debug, Clone, Default, Deserialize, Validate)]
+#[validate(schema(function = "validate_source_config"))]
 pub struct SourceConfig {
     /// Legacy single-source block. Works identically to v4.x.
     #[serde(default)]
@@ -142,13 +144,36 @@ pub struct SourceConfig {
     pub llu: Option<LluSourceConfig>,
 
     /// Named multi-source blocks: each key becomes the source name
-    /// (used in MQTT topic prefixes, client IDs, log context).
+    /// (used in heartbeat files, MQTT topic prefixes, client IDs, log
+    /// context). Names must be 1..=21 ASCII `[A-Za-z0-9_-]` characters so
+    /// they are safe in paths and leave room for the `_{name}` MQTT
+    /// client-id suffix within the 23-character limit.
     /// When `[source.llu]` is present, `sources` is ignored — the legacy
     /// block wins at wiring time (`build_default_source` in main.rs logs a
     /// warning when both are configured together).
     #[serde(default)]
     #[validate(nested)]
     pub sources: HashMap<String, LluSourceConfig>,
+}
+
+fn validate_source_config(cfg: &SourceConfig) -> Result<(), ValidationError> {
+    for name in cfg.sources.keys() {
+        if name.is_empty()
+            || name.len() > 21
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(ValidationError::new("source_name_invalid").with_message(
+                format!(
+                    "source_name_invalid: invalid source name {name:?}; use 1..=21 ASCII \
+                     letters, digits, '-' or '_'"
+                )
+                .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Sink-specific configuration. Mirrors `SourceConfig`: each variant
@@ -193,27 +218,41 @@ pub struct NightscoutSinkConfig {
 }
 
 fn validate_http_url(value: &str) -> Result<(), ValidationError> {
-    if value.starts_with("https://") {
+    let url = Url::parse(value).map_err(|_| ValidationError::new("url_parse"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ValidationError::new("url_scheme"));
+    }
+    let host = url
+        .host()
+        .ok_or_else(|| ValidationError::new("url_empty_host"))?;
+    if let Host::Domain(domain) = host
+        && domain.trim_matches('.').is_empty()
+    {
+        return Err(ValidationError::new("url_invalid_host"));
+    }
+    // `Url` normalises away an empty `@` marker, so inspect the raw
+    // authority as well as the parsed credentials.
+    let raw_authority = value
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '\\', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    if url.authority().contains('@')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || raw_authority.contains('@')
+    {
+        return Err(ValidationError::new("url_userinfo"));
+    }
+    if url.scheme() == "https" {
         return Ok(());
     }
-    if value.starts_with("http://") {
-        // Allow plaintext only for loopback (local dev / tests).
-        let rest = value.strip_prefix("http://").unwrap_or("");
-        let host_port = rest.split('/').next().unwrap_or("");
-        // Bracketed IPv6 (`[::1]:8080`) must be unwrapped before the
-        // `:port` split below — an IPv6 address itself contains colons,
-        // so splitting on ':' first would truncate at the first segment.
-        let host = if let Some(inner) = host_port.strip_prefix('[') {
-            inner.split(']').next().unwrap_or("")
-        } else {
-            host_port.split(':').next().unwrap_or("")
-        };
-        if matches!(host, "localhost" | "127.0.0.1" | "::1") {
-            return Ok(());
-        }
-        return Err(ValidationError::new("url_scheme_insecure"));
+    // Allow plaintext only for exact loopback hosts (local dev / tests).
+    match host {
+        Host::Domain(host) if host.eq_ignore_ascii_case("localhost") => Ok(()),
+        Host::Ipv4(ip) if ip == Ipv4Addr::LOCALHOST => Ok(()),
+        Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => Ok(()),
+        _ => Err(ValidationError::new("url_scheme_insecure")),
     }
-    Err(ValidationError::new("url_scheme"))
 }
 
 /// QoS level for MQTT publishes. Deserialised from a TOML integer
@@ -259,7 +298,7 @@ impl TryFrom<u8> for MqttQos {
 /// `[sink.mqtt]` block. Supply the password via
 /// `GLUCO_HUB__SINK__MQTT__PASSWORD`; do not embed it in TOML.
 #[derive(Debug, Clone, Deserialize, Validate)]
-#[validate(schema(function = "validate_mqtt_tailscale_tls"))]
+#[validate(schema(function = "validate_mqtt_config"))]
 #[cfg_attr(not(feature = "sink-mqtt"), allow(dead_code))]
 pub struct MqttSinkConfig {
     /// Broker hostname or IP — no scheme prefix.
@@ -428,6 +467,32 @@ fn validate_file_path(value: &str) -> Result<(), ValidationError> {
     }
     if value.trim().is_empty() {
         return Err(ValidationError::new("file_path_empty"));
+    }
+    Ok(())
+}
+
+/// Struct-level validator for cross-field MQTT rules.
+fn validate_mqtt_config(cfg: &MqttSinkConfig) -> Result<(), ValidationError> {
+    validate_mqtt_mtls(cfg)?;
+    validate_mqtt_tailscale_tls(cfg)
+}
+
+/// mTLS needs both halves of the client identity, and only makes sense
+/// with TLS enabled. Rejecting here prevents a one-sided pair from
+/// silently downgrading to server-only TLS.
+fn validate_mqtt_mtls(cfg: &MqttSinkConfig) -> Result<(), ValidationError> {
+    let has_cert = cfg.client_cert_file.is_some();
+    let has_key = cfg.client_key_file.is_some();
+    if has_cert != has_key {
+        return Err(ValidationError::new("mtls_cert_key_pair").with_message(
+            "mtls_cert_key_pair: client_cert_file and client_key_file must both be set for mTLS"
+                .into(),
+        ));
+    }
+    if (has_cert || has_key) && !cfg.tls {
+        return Err(ValidationError::new("mtls_requires_tls").with_message(
+            "mtls_requires_tls: client_cert_file/client_key_file require tls = true".into(),
+        ));
     }
     Ok(())
 }
@@ -626,6 +691,13 @@ const ENV_PREFIX: &str = "GLUCO_HUB";
 /// loader first tries `./config.toml` and otherwise falls back to a set of
 /// built-in defaults suitable for local development.
 pub fn load(override_path: Option<&Path>) -> Result<Config, ConfigError> {
+    load_with_env(override_path, None)
+}
+
+fn load_with_env(
+    override_path: Option<&Path>,
+    env: Option<HashMap<String, String>>,
+) -> Result<Config, ConfigError> {
     let mut builder = ConfigBuilder::builder()
         .set_default("http.enabled", true)?
         .set_default("http.bind", "127.0.0.1:8080")?
@@ -636,10 +708,13 @@ pub fn load(override_path: Option<&Path>) -> Result<Config, ConfigError> {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_PATH));
     builder = builder.add_source(File::from(path).format(FileFormat::Toml).required(false));
 
+    // Environment values stay strings here so secrets such as "00123",
+    // "1e3" or "True" are not coerced; typed fields are parsed by the
+    // config crate's deserializer.
     builder = builder.add_source(
         Environment::with_prefix(ENV_PREFIX)
             .separator("__")
-            .try_parsing(true),
+            .source(env),
     );
 
     let cfg: Config = builder.build()?.try_deserialize()?;
@@ -1292,5 +1367,186 @@ region = "EU"
         assert!(validate_http_url("http://127.0.0.1:8080/api").is_ok());
         assert!(validate_http_url("http://example.com/api").is_err());
         assert!(validate_http_url("https://example.com/api").is_ok());
+        assert!(validate_http_url("https://example.com:8443/api?x=1").is_ok());
+    }
+
+    #[test]
+    fn validate_http_url_rejects_userinfo_invalid_and_insecure_urls() {
+        for bad in [
+            "http://localhost:80@evil.com",
+            "https://user:pass@example.com/api",
+            "http://@evil.com",
+            "https://",
+            "https://.",
+            "http://",
+            "not a url",
+            "ftp://example.com/api",
+            "http://example.com/api",
+            "http://localhost.evil.com/api",
+            "http://127.0.0.2/api",
+        ] {
+            assert!(validate_http_url(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert_eq!(
+            validate_http_url("http://localhost:80@evil.com")
+                .unwrap_err()
+                .code,
+            "url_userinfo"
+        );
+        assert_eq!(validate_http_url("https://").unwrap_err().code, "url_parse");
+        assert_eq!(
+            validate_http_url("https://.").unwrap_err().code,
+            "url_invalid_host"
+        );
+    }
+
+    #[test]
+    fn env_secrets_keep_literal_values_while_typed_fields_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_with_llu(dir.path(), "EU", None);
+        for secret in ["00123", "1e3", "True"] {
+            let env = HashMap::from([(
+                "GLUCO_HUB__SOURCE__LLU__PASSWORD".to_string(),
+                secret.to_string(),
+            )]);
+            let cfg = load_with_env(Some(&path), Some(env)).expect("load with env secret");
+            let llu = cfg.source.llu.expect("llu present");
+            assert_eq!(
+                llu.password.expect("password").expose_secret(),
+                secret,
+                "env secret must not be coerced"
+            );
+        }
+
+        let env = HashMap::from([
+            (
+                "GLUCO_HUB__SOURCE__LLU__PASSWORD".to_string(),
+                "00123".to_string(),
+            ),
+            (
+                "GLUCO_HUB__POLLER__INTERVAL_SECS".to_string(),
+                "90".to_string(),
+            ),
+            ("GLUCO_HUB__HTTP__ENABLED".to_string(), "false".to_string()),
+        ]);
+        let cfg = load_with_env(Some(&path), Some(env)).expect("load numeric env");
+        assert_eq!(cfg.poller.interval_secs, 90);
+        assert!(!cfg.http.enabled);
+    }
+
+    fn write_mqtt_config(dir: &std::path::Path, extra: &str) -> PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[http]
+bind = "127.0.0.1:9000"
+
+[poller]
+interval_secs = 60
+
+[sink.mqtt]
+broker_host = "broker.example.com"
+broker_port = 8883
+client_id = "gluco-hub"
+topic_prefix = "gluco-hub"
+{extra}
+"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn mqtt_mtls_requires_both_cert_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        for extra in [
+            r#"client_cert_file = "/tmp/client.crt""#,
+            r#"client_key_file = "/tmp/client.key""#,
+        ] {
+            let path = write_mqtt_config(dir.path(), extra);
+            let err = load(Some(&path)).expect_err("one-sided mTLS pair must be rejected");
+            assert!(matches!(err, ConfigError::Validate(_)));
+            assert!(err.to_string().contains("mtls_cert_key_pair"), "{err}");
+        }
+    }
+
+    #[test]
+    fn mqtt_mtls_rejects_cert_and_key_when_tls_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_mqtt_config(
+            dir.path(),
+            r#"
+tls = false
+client_cert_file = "/tmp/client.crt"
+client_key_file = "/tmp/client.key"
+"#,
+        );
+        let err = load(Some(&path)).expect_err("mTLS with tls=false must be rejected");
+        assert!(matches!(err, ConfigError::Validate(_)));
+        assert!(err.to_string().contains("mtls_requires_tls"), "{err}");
+    }
+
+    #[test]
+    fn mqtt_mtls_accepts_matching_pair_with_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_mqtt_config(
+            dir.path(),
+            r#"
+client_cert_file = "/tmp/client.crt"
+client_key_file = "/tmp/client.key"
+"#,
+        );
+        let cfg = load(Some(&path)).expect("matching mTLS pair with tls=true must load");
+        let mqtt = cfg.sink.mqtt.expect("mqtt present");
+        assert_eq!(mqtt.client_cert_file.as_deref(), Some("/tmp/client.crt"));
+        assert_eq!(mqtt.client_key_file.as_deref(), Some("/tmp/client.key"));
+    }
+
+    fn write_named_source_config(dir: &std::path::Path, name: &str) -> PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[http]
+bind = "127.0.0.1:9000"
+
+[poller]
+interval_secs = 60
+
+[source.sources."{name}"]
+email = "patient@example.com"
+password = "test_secret"
+region = "EU"
+"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn rejects_unsafe_source_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_name = "a".repeat(22);
+        for name in ["a/b", "a#b", "a+b", "a.b", "", "a b", &long_name] {
+            let path = write_named_source_config(dir.path(), name);
+            let err = load(Some(&path)).expect_err("unsafe source name must be rejected");
+            assert!(matches!(err, ConfigError::Validate(_)));
+            assert!(err.to_string().contains("source_name_invalid"), "{err}");
+        }
+    }
+
+    #[test]
+    fn accepts_safe_source_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["kitchen", "sensor_1-a", &"a".repeat(21)] {
+            let path = write_named_source_config(dir.path(), name);
+            let cfg = load(Some(&path)).expect("safe source name must load");
+            assert!(cfg.source.sources.contains_key(name));
+        }
     }
 }
