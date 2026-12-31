@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 /**
  * Deterministic Node.js unit + syntax tests for the inline script in
  * clock.html. No browser or dependencies required.
