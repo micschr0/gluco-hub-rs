@@ -16,50 +16,72 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-PORT="${GLUCO_HUB_SMOKE_PORT:-18080}"
+pick_free_port() {
+    local port
+    for _ in $(seq 1 50); do
+        port=$((10000 + RANDOM % 20000))
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+            printf '%s\n' "$port"
+            return 0
+        fi
+    done
+    echo "ERROR: could not find a free TCP port" >&2
+    return 1
+}
+
+PORT="${GLUCO_HUB_SMOKE_PORT:-$(pick_free_port)}"
 BIND="127.0.0.1:${PORT}"
 BASE="http://${BIND}"
 CONFIG="${REPO_ROOT}/config.example.toml"
 
-# Don't try to launch a real LLU source: ensure no [source.llu] block
-# slipped in via env overrides from a prior shell.
-unset GLUCO_HUB__SOURCE__LLU__EMAIL || true
-unset GLUCO_HUB__SOURCE__LLU__PASSWORD || true
-unset GLUCO_HUB__SOURCE__LLU__REGION || true
-
-export GLUCO_HUB__HTTP__BIND="${BIND}"
-export GLUCO_HUB_LOG_PRETTY="${GLUCO_HUB_LOG_PRETTY:-1}"
-export RUST_LOG="${RUST_LOG:-gluco_hub=info}"
-
 LOG="$(mktemp)"
-trap 'rm -f "$LOG"' EXIT
+GLUCOSE_BODY="$(mktemp)"
+METRICS_HEADERS="$(mktemp)"
+STATE_DIR="$(mktemp -d)"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+BIN="${TARGET_DIR}/debug/gluco-hub"
+
+# Always reap the child and remove temp/state files, even when an
+# assertion below fails or the script is interrupted.
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM ERR
+    if [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    if [ -n "${SMOKE_FAIL:-}" ] || [ "$status" -ne 0 ]; then
+        echo "==> binary log on failure:"
+        cat "$LOG" >&2
+    fi
+    rm -f "$LOG" "$GLUCOSE_BODY" "$METRICS_HEADERS"
+    rm -rf "$STATE_DIR"
+}
+trap cleanup EXIT
+trap 'SMOKE_FAIL=1' ERR
+trap 'SMOKE_FAIL=1; exit 130' INT
+trap 'SMOKE_FAIL=1; exit 143' TERM
 
 echo "==> building gluco-hub with mock-source…"
 cargo build --quiet --features mock-source
 
-BIN="${REPO_ROOT}/target/debug/gluco-hub"
 if [ ! -x "$BIN" ]; then
     echo "ERROR: $BIN not found after build" >&2
     exit 1
 fi
 
 echo "==> launching $BIN run -c $CONFIG on $BIND"
-"$BIN" run -c "$CONFIG" >"$LOG" 2>&1 &
+# Run with a clean environment so ambient GLUCO_HUB__* overrides (real
+# sinks, bearer auth, ports) cannot leak into the smoke run.
+env -i \
+    PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
+    HOME="${HOME:-/tmp}" \
+    GLUCO_HUB__HTTP__BIND="$BIND" \
+    GLUCO_HUB__STATE__DIR="$STATE_DIR" \
+    GLUCO_HUB_LOG_PRETTY="${GLUCO_HUB_LOG_PRETTY:-1}" \
+    RUST_LOG="${RUST_LOG:-gluco_hub=info}" \
+    "$BIN" run -c "$CONFIG" >"$LOG" 2>&1 &
 PID=$!
-
-# Always reap the child, even when an assertion below fails.
-cleanup() {
-    if kill -0 "$PID" 2>/dev/null; then
-        kill -TERM "$PID" 2>/dev/null || true
-        wait "$PID" 2>/dev/null || true
-    fi
-    if [ -n "${SMOKE_FAIL:-}" ]; then
-        echo "==> binary log on failure:"
-        cat "$LOG" >&2
-    fi
-    rm -f "$LOG"
-}
-trap 'SMOKE_FAIL=1; cleanup' INT TERM ERR
 
 echo "==> waiting for /healthz…"
 for _ in $(seq 1 50); do
@@ -75,18 +97,18 @@ curl -fsS "$BASE/healthz"
 echo
 
 echo "==> /glucose/latest (cache empty before first poll → 503 + API001)"
-HTTP=$(curl -sS -o /tmp/cgm-smoke-glucose -w '%{http_code}' "$BASE/glucose/latest")
-cat /tmp/cgm-smoke-glucose; echo
+HTTP=$(curl -sS -o "$GLUCOSE_BODY" -w '%{http_code}' "$BASE/glucose/latest")
+cat "$GLUCOSE_BODY"; echo
 case "$HTTP" in
     503)
-        if ! grep -q '"API001"' /tmp/cgm-smoke-glucose; then
+        if ! grep -q '"API001"' "$GLUCOSE_BODY"; then
             echo "ERROR: 503 body missing API001 marker" >&2; SMOKE_FAIL=1; exit 1
         fi
         ;;
     200)
         # First mock poll already fired — the body must have an `sgv`
         # field so the smoke proves the cache→API path works too.
-        if ! grep -q '"glucose_mgdl"' /tmp/cgm-smoke-glucose; then
+        if ! grep -q '"glucose_mgdl"' "$GLUCOSE_BODY"; then
             echo "ERROR: 200 body missing glucose_mgdl" >&2; SMOKE_FAIL=1; exit 1
         fi
         ;;
@@ -96,8 +118,8 @@ case "$HTTP" in
 esac
 
 echo "==> /metrics (Prometheus exposition)"
-curl -fsS -D /tmp/cgm-smoke-headers "$BASE/metrics" | head -n 20
-grep -qi '^content-type: text/plain' /tmp/cgm-smoke-headers || {
+curl -fsS -D "$METRICS_HEADERS" "$BASE/metrics" | head -n 20
+grep -qi '^content-type: text/plain' "$METRICS_HEADERS" || {
     echo "ERROR: /metrics did not return text/plain" >&2
     SMOKE_FAIL=1; exit 1
 }

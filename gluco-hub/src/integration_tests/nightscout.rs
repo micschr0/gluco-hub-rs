@@ -8,7 +8,7 @@
 //!  * idempotency: NS dedups by `(deviceId, date)` in the `entries`
 //!    collection — verified end-to-end against MongoDB persistence;
 //!  * auth-failure path: real NS returns 401, surfaced as a sink-side
-//!    `CoreError::Sink` with NS003.
+//!    `CoreError::Sink` with NS002.
 //!
 //! Each `#[tokio::test]` spins up its own compose stack (NS + Mongo).
 //! Boot is ~30 s; mark `--test-threads=1` in CI to avoid simultaneous
@@ -116,8 +116,8 @@ async fn wrong_api_secret_surfaces_as_sink_error() {
     let err = result.expect_err("must fail with wrong api_secret");
     let msg = err.to_string();
     assert!(
-        msg.contains("NS00") || msg.contains("401") || msg.contains("Unauthorized"),
-        "expected NS-auth-error code in {msg:?}"
+        msg.contains("[NS002]"),
+        "expected [NS002] auth error in {msg:?}"
     );
 }
 

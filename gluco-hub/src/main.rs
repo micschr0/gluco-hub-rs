@@ -32,6 +32,7 @@ mod sink_routing_tests;
 #[derive(Debug, Parser)]
 #[command(
     name = "gluco-hub",
+    version,
     about = "LibreLink Up → HTTP/Nightscout/MQTT bridge"
 )]
 struct Cli {
@@ -1104,6 +1105,15 @@ mod tests {
     use gluco_hub_core::Timestamp;
     use gluco_hub_core::{CoreError, GlucoseMgDl, PatientId, Reading, SourceId, Trend};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn cli_exposes_package_version() {
+        use clap::CommandFactory;
+        assert_eq!(
+            Cli::command().get_version(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     /// Test sink that records every push and can be set to fail.
     struct RecorderSink {
