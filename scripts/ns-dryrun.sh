@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Live, read-only probe against the configured Nightscout instance.
-# Hits `GET /api/v3/entries?count=1` ONLY — never POSTs an entry.
+# Hits `GET /api/v1/entries.json?count=1` ONLY — never POSTs an entry.
 # Use AFTER `scripts/llu-dryrun.sh` and BEFORE running the bridge for
 # real, to confirm the api-secret hashes correctly and the NS URL +
 # TLS path actually work.

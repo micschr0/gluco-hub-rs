@@ -6,6 +6,11 @@
 # shutdown. Catches "the example doesn't work" before a new operator
 # does, without needing a real LibreLink Up account.
 #
+# Requires: curl on PATH, plus a Rust toolchain to build the binary with
+# the `mock-source` feature. Honors CARGO_TARGET_DIR when locating the
+# built binary and TMPDIR for its temporary files, all of which are
+# cleaned up on exit.
+#
 # Exit codes:
 #   0  every endpoint returned the expected status; binary shut down
 #      cleanly on SIGTERM.
@@ -15,6 +20,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "ERROR: curl is required for scripts/smoke.sh" >&2
+    exit 1
+fi
 
 pick_free_port() {
     local port
@@ -34,10 +44,11 @@ BIND="127.0.0.1:${PORT}"
 BASE="http://${BIND}"
 CONFIG="${REPO_ROOT}/config.example.toml"
 
-LOG="$(mktemp)"
-GLUCOSE_BODY="$(mktemp)"
-METRICS_HEADERS="$(mktemp)"
-STATE_DIR="$(mktemp -d)"
+WORK_DIR="$(mktemp -d)"
+LOG="$WORK_DIR/gluco-hub.log"
+GLUCOSE_BODY="$WORK_DIR/glucose-body"
+METRICS_HEADERS="$WORK_DIR/metrics-headers"
+STATE_DIR="$WORK_DIR/state"
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 BIN="${TARGET_DIR}/debug/gluco-hub"
 
@@ -52,15 +63,17 @@ cleanup() {
     fi
     if [ -n "${SMOKE_FAIL:-}" ] || [ "$status" -ne 0 ]; then
         echo "==> binary log on failure:"
-        cat "$LOG" >&2
+        if [ -f "$LOG" ]; then
+            cat "$LOG" >&2
+        fi
     fi
-    rm -f "$LOG" "$GLUCOSE_BODY" "$METRICS_HEADERS"
-    rm -rf "$STATE_DIR"
+    rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
 trap 'SMOKE_FAIL=1' ERR
 trap 'SMOKE_FAIL=1; exit 130' INT
 trap 'SMOKE_FAIL=1; exit 143' TERM
+mkdir -p "$STATE_DIR"
 
 echo "==> building gluco-hub with mock-source…"
 cargo build --quiet --features mock-source
