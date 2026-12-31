@@ -3,7 +3,7 @@
 //! `NightscoutSink` — implements `Sink` over `NightscoutClient`.
 //!
 //! The trait error type is `CoreError`, but we want the inner LLU/NS
-//! `error_code` ("NS001"…"NS005") to survive into metrics labels. We
+//! `error_code` ("NS001"…"NS006") to survive into metrics labels. We
 //! embed the code as a `[NSxxx]` prefix in `CoreError::Sink::message`
 //! so the poll-loop fan-out can extract it without coupling to NS
 //! types.
@@ -131,6 +131,88 @@ mod tests {
             panic!("expected CoreError::Sink");
         };
         assert!(message.starts_with("[NS002]"), "got: {message}");
+    }
+
+    #[tokio::test]
+    async fn push_403_carries_ns006() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let err = build_sink(&server)
+            .push(&[one_reading()])
+            .await
+            .unwrap_err();
+        let CoreError::Sink { message } = err else {
+            panic!("expected CoreError::Sink");
+        };
+        assert!(message.starts_with("[NS006]"), "got: {message}");
+    }
+
+    #[tokio::test]
+    async fn three_403_auth_errors_then_201_drain_dlq_backlog() {
+        use crate::dlq::DlqSink;
+        use gluco_hub_core::Sink as _;
+        use std::sync::Arc;
+        let server = MockServer::start().await;
+        // Seed the DLQ backlog with a retryable 503 (client retries twice,
+        // so three POSTs consume this mock), then three consecutive 403s.
+        // On unfixed main 403 maps to fatal NS003 and parks the backlog on
+        // the third poll; fixed code maps it to retryable NS006.
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(403))
+            .up_to_n_times(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sink = Arc::new(build_sink(&server));
+        let dlq = DlqSink::open(sink, dir.path(), 1000).unwrap();
+        let batch = [
+            reading_at(1_700_000_000, 100.0),
+            reading_at(1_700_000_300, 110.0),
+        ];
+
+        // Cycle 1: retryable 503 queues the batch in the DLQ.
+        assert!(dlq.push(&batch).await.is_err());
+        assert_eq!(dlq.current_size().await, 2);
+        // Cycles 2-4: three consecutive 403s keep the backlog queued.
+        for attempt in 1..=3 {
+            assert!(dlq.push(&[]).await.is_err(), "403 attempt {attempt}");
+            assert_eq!(dlq.current_size().await, 2, "403 attempt {attempt}");
+            assert!(
+                !dir.path().join("dlq/nightscout.poison.jsonl").exists(),
+                "403 attempt {attempt}"
+            );
+        }
+        // Cycle 5: 201 drains everything.
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert!(!dir.path().join("dlq/nightscout.poison.jsonl").exists());
+        let posts = server
+            .received_requests()
+            .await
+            .expect("requests")
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 7, "3x503 retries + 3x403 + 201");
+        let last_body: serde_json::Value = serde_json::from_slice(&posts[6].body).unwrap();
+        assert_eq!(last_body.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

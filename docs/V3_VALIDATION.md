@@ -110,7 +110,7 @@ File any unticked item as an issue before the merge / release.
 
 ## 7. Negative / error paths
 
-- [ ] Wrong NS api_secret: `cgm_sink_push_errors_total{sink="nightscout",error_code="NS003"}`
+- [ ] Wrong NS api_secret: `cgm_sink_push_errors_total{sink="nightscout",error_code="NS002"}`
       increments; DLQ accumulates; container does not crash.
 - [ ] Wrong MQTT password: `cgm_sink_push_errors_total{sink="mqtt",error_code="MQTT003"}`
       increments; container retries via rumqttc backoff.

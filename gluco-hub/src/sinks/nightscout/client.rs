@@ -47,6 +47,9 @@ pub enum NsError {
 
     #[error("[NS005] invalid base URL: {reason}")]
     InvalidBaseUrl { reason: String },
+
+    #[error("[NS006] Nightscout forbidden: 403")]
+    Forbidden,
 }
 
 impl NsError {
@@ -62,6 +65,7 @@ impl NsError {
             NsError::Status { .. } => "NS003",
             NsError::Retryable { .. } => "NS004",
             NsError::InvalidBaseUrl { .. } => "NS005",
+            NsError::Forbidden => "NS006",
         }
     }
 }
@@ -116,6 +120,9 @@ impl NightscoutClient {
         }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            // Never follow redirects: a 301/302 would turn POST into GET and
+            // drop the body, while a cross-host 307/308 could leak api-secret.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(NsError::from)?;
         Ok(Self {
@@ -167,6 +174,9 @@ impl NightscoutClient {
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(NsError::Unauthorized);
         }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(NsError::Forbidden);
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -210,12 +220,16 @@ impl NightscoutClient {
     ///
     /// Status mapping (per attempt):
     /// - 2xx → `Ok(())`. Empty body on `201 Created` is normal.
-    /// - 401 → `NsError::Unauthorized` (terminal; no retry).
+    /// - 401 → `NsError::Unauthorized` (`NS002`; retryable in the DLQ, no
+    ///   immediate HTTP retry).
+    /// - 403 → `NsError::Forbidden` (`NS006`; retryable in the DLQ, no
+    ///   immediate HTTP retry).
     /// - 429, 5xx → `NsError::Retryable { status }` — automatically
     ///   retried up to [`MAX_POST_RETRIES`] times with exponential
     ///   backoff (200 ms, 400 ms). The final failure surfaces with
     ///   the same status as the last attempt.
-    /// - Anything else → `NsError::Status { status }` (terminal).
+    /// - Anything else (including redirects, which are never followed) →
+    ///   `NsError::Status { status }` (terminal payload rejection).
     ///
     /// Each retry increments
     /// `cgm_sink_post_retry_total{sink="nightscout", attempt=N}`. No
@@ -273,6 +287,9 @@ impl NightscoutClient {
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(NsError::Unauthorized);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(NsError::Forbidden);
         }
         let code = status.as_u16();
         if code == 429 || (500..=599).contains(&code) {
@@ -480,5 +497,76 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, NsError::Retryable { status: 429 }));
+    }
+
+    #[tokio::test]
+    async fn maps_403_to_forbidden_ns006() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .post_entries(&[reading()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NsError::Forbidden));
+        assert_eq!(err.error_code(), "NS006");
+        assert!(err.to_string().starts_with("[NS006]"));
+    }
+
+    #[tokio::test]
+    async fn redirect_302_post_is_error_and_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/api/v1/entries"))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .post_entries(&[reading()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NsError::Status { status: 302 }));
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "302 redirect must not be followed");
+        assert_eq!(requests[0].method.as_str(), "POST");
+        assert!(!requests[0].body.is_empty(), "POST body must be sent once");
+    }
+
+    #[tokio::test]
+    async fn cross_host_307_does_not_forward_secret_or_body() {
+        let source = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/api/v1/entries", target.uri())),
+            )
+            .mount(&source)
+            .await;
+        let err = client(&source)
+            .post_entries(&[reading()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NsError::Status { status: 307 }));
+        let target_requests = target.received_requests().await.expect("requests");
+        assert!(
+            target_requests.is_empty(),
+            "cross-host 307 must not forward api-secret or body"
+        );
+        let source_requests = source.received_requests().await.expect("requests");
+        assert_eq!(source_requests.len(), 1);
+        assert_eq!(source_requests[0].method.as_str(), "POST");
+        assert_eq!(
+            source_requests[0]
+                .headers
+                .get("api-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("fe1bae27cb7c1fb823f496f286e78f1d2ae87734")
+        );
+        assert!(!source_requests[0].body.is_empty());
     }
 }
