@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/micschr0/gluco-hub-rs/security/advisories/new
+    about: Report credential leaks, auth bypass, or other sensitive security issues privately.
+  - name: Troubleshooting guide
+    url: https://github.com/micschr0/gluco-hub-rs/blob/main/docs/OPERATIONS.md#troubleshooting
+    about: Check common error codes and fixes before opening an issue.
+  - name: Support guide
+    url: https://github.com/micschr0/gluco-hub-rs/blob/main/SUPPORT.md
+    about: Where to ask questions and what to include in a report.

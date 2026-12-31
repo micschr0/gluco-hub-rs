@@ -22,7 +22,6 @@ gluco-hub-rs is a small, self-hosted relay between a CGM (currently LibreLink Up
 > [!NOTE]
 > **For:** technical LibreLink Up users moving CGM data between systems.
 > **Not for:** therapy, dosing, diagnosis, or replacing approved tools — see [DISCLAIMER.md](./DISCLAIMER.md).
-> **Vibe:** a practice ground for the Rust ecosystem and agentic coding.
 
 ```text
   SOURCES              CORE             SINKS              CONSUMERS
@@ -50,10 +49,11 @@ gluco-hub-rs is a small, self-hosted relay between a CGM (currently LibreLink Up
 
 - A **FreeStyle Libre** sensor (Libre 2 / 3) linked to a **LibreLink Up** account — same email/password as the LibreLinkUp mobile app. No other CGMs supported today.
 - One of:
-  - **Container** — Docker or Podman; no Rust toolchain needed (see [Container](#container))
-  - **Native** — Rust ≥ 1.95 to build from source
+  - **Container** — Docker or Podman; no Rust toolchain needed (see [Container](#container)). The Compose path also needs the Docker Compose plugin.
+  - **Native** — Rust ≥ 1.95 with Cargo to build from source (Linux, macOS, or WSL).
+- `bash` and `curl` for the helper scripts (`scripts/smoke.sh`, `scripts/*-dryrun.sh`) and manual health checks.
 
-A [`Taskfile.yml`](./Taskfile.yml) wraps all common commands — run `task` to list targets (requires [go-task](https://taskfile.dev)).
+A [`Taskfile.yml`](./Taskfile.yml) wraps all common commands — run `task` to list targets (requires [go-task](https://taskfile.dev), optional).
 
 ## Quick start
 
@@ -113,7 +113,7 @@ export GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET='…'
 **File-based (when you prefer a checked-in TOML):**
 
 ```bash
-cp config.example.toml config.toml   # edit [source.llu] and [sink.nightscout] — email & region live here
+cp config.example.toml config.toml   # uncomment [source.llu] and [sink.nightscout], then edit email/region/base_url
 
 # Secrets still go in env vars, never in the TOML file:
 export GLUCO_HUB__SOURCE__LLU__PASSWORD='…'
@@ -122,6 +122,8 @@ export GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET='…'
 ./target/release/gluco-hub -c config.toml check-config
 ./target/release/gluco-hub -c config.toml run
 ```
+
+`config.example.toml` leaves the optional `[source.llu]`, `[sink.nightscout]`, and `[sink.mqtt]` blocks commented out so `scripts/smoke.sh` can run credentials-free; uncomment the blocks you use.
 
 ## Cargo features
 
@@ -133,14 +135,14 @@ cargo build --release --features "source-llu sink-nightscout sink-mqtt"
 
 ## Configuration
 
-`config.toml` is **optional** — `GLUCO_HUB__*` environment variables alone can configure everything (useful for containers / Compose / Kubernetes). When a `config.toml` is present, env vars override its values key by key. Keep secrets in env vars; the TOML file holds none.
+`config.toml` is **optional** — `GLUCO_HUB__*` environment variables alone can configure everything (useful for containers / Compose / Kubernetes). When a `config.toml` is present, env vars override its values key by key. Keep secrets in env vars or a `password_file`; the TOML file holds none.
 
 For a file-based setup, copy `config.example.toml` and uncomment the sections you need:
 
 ```toml
 [http]
 # enabled = false              # MQTT-only deployments: skip TCP listener entirely
-bind = "0.0.0.0:8080"
+bind = "127.0.0.1:8080"        # safe local default; override to 0.0.0.0:8080 in a container
 # Bearer auth for /metrics, /glucose/* and Clock View data endpoints: set GLUCO_HUB__HTTP__BEARER_TOKEN=<token>
 
 [poller]
@@ -167,6 +169,9 @@ topic_prefix   = "gluco-hub/gluco-hub-1"
 # Tailscale (optional): resolve broker via tailscaled; requires tls = false
 # tailscale_hostname = "mqtt-broker"
 # Password via env: export GLUCO_HUB__SINK__MQTT__PASSWORD=…
+```
+
+`config.example.toml` keeps the optional source and sink blocks commented out so the credentials-free smoke test works out of the box; uncomment `[source.llu]` and `[sink.nightscout]` (and/or `[sink.mqtt]`) for a file-based deployment. Multiple LLU accounts can be configured with `[source.sources.<name>]`; set `per_source = true` in `[sink.mqtt]` to give each source its own MQTT client ID and topic prefix. See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md#configuration-reference) for every key and validation rule.
 
 Any TOML key can also be overridden at runtime via `GLUCO_HUB__SECTION__KEY` (double-underscore as separator):
 
@@ -182,13 +187,14 @@ GLUCO_HUB__HTTP__BIND=0.0.0.0:9090 GLUCO_HUB__POLLER__INTERVAL_SECS=30 ./gluco-h
 | Path                  | Auth            | Response                                   |
 | --------------------- | --------------- | ------------------------------------------ |
 | `GET /healthz`        | public          | `{"status":"ok","version":"…"}`            |
-| `GET /metrics`        | optional Bearer | Operational Prometheus metrics (v0.0.4)   |
+| `GET /api/v1/status`  | public          | Poll/MQTT/DLQ status JSON (`Cache-Control: no-store`), or `503` `{"error":"no_reading_yet"}` before the first reading |
+| `GET /metrics`        | optional Bearer | Operational Prometheus metrics             |
 | `GET /glucose/latest` | optional Bearer | Latest cached reading, or `503` + `API001` |
 | `GET /clock/state`, `/clock/history`, `/clock/events` | optional Bearer or Clock View cookie | Clock View JSON / SSE data |
-| `GET /clock/session`  | optional Bearer or Clock View cookie | Mints/renews the Clock View cookie; redirects to `/clock` on exchange |
+| `GET /clock/session`  | optional Bearer or Clock View cookie | Mints/renews the Clock View cookie; redirects to `../clock` on exchange |
 | `GET /clock`, `/`     | public          | Clock View HTML shell (mints a cookie when the Bearer header is present) |
 
-Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` puts `/metrics`, `/glucose/*` and the Clock View data endpoints behind auth. The Clock View HTML shell (`/clock`, `/`) stays public, but its same-origin `fetch`/`EventSource` requests authenticate with a short-lived `HttpOnly`, `SameSite=Strict`, host-only cookie (`Path=/`, `Max-Age=300`, `Secure` behind TLS/forwarded HTTPS) scoped to the clock data endpoints — it cannot access `/glucose/*` or `/metrics`, and the configured bearer never appears in HTML, JS, or data URLs. Mint the cookie once with `GET /clock/session?token=<bearer>` (redirects to `/clock` with `no-store`/`no-referrer`) or let a reverse proxy send `Authorization: Bearer` on `/clock`; long-lived displays renew the cookie automatically and show an expired state instead of reconnecting forever. Every response also carries the header `X-Disclaimer: not-for-medical-use` — that header is the canonical machine-readable disclaimer signal; long-form text lives in `DISCLAIMER.md`. Example reading response:
+`GET /api/v1/status` is public and carries `Cache-Control: no-store`. Setting `GLUCO_HUB__HTTP__BEARER_TOKEN` puts `/metrics`, `/glucose/*` and the Clock View data endpoints behind auth. The Clock View HTML shell (`/clock`, `/`) stays public, but its same-origin `fetch`/`EventSource` requests authenticate with a short-lived `HttpOnly`, `SameSite=Strict`, host-only cookie (`Path=/`, `Max-Age=300`, `Secure` behind TLS/forwarded HTTPS) scoped to the clock data endpoints — it cannot access `/glucose/*` or `/metrics`, and the configured bearer never appears in HTML, JS, or data URLs. Mint the cookie once with `GET /clock/session?token=<bearer>` (redirects to `/clock` with `no-store`/`no-referrer`) or let a reverse proxy send `Authorization: Bearer` on `/clock`; long-lived displays renew the cookie automatically and show an expired state instead of reconnecting forever. Every response also carries the header `X-Disclaimer: not-for-medical-use` — that header is the canonical machine-readable disclaimer signal; long-form text lives in `DISCLAIMER.md`. Example reading response:
 
 ```json
 {
@@ -223,7 +229,7 @@ Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every 
 
 | Tag                   | Mover                                  | Stability                                | Use case                       |
 | --------------------- | -------------------------------------- | ---------------------------------------- | ------------------------------ |
-| `:main`               | every push to `main`                   | stabilising — main is release-cut source | dev tracking after V3 lands    |
+| `:main`               | every push to `main`                   | stabilising — main is release-cut source | dev tracking of `main`         |
 | `:testing`            | latest pre-release tag                 | RC / beta / alpha — pre-validation only  | beta channel                   |
 | `:sha-<short>`        | immutable                              | snapshot of one commit                   | reproducible pinning           |
 | `:YYYY.MDD.PATCH-rc.N` | immutable                            | release candidate                        | pre-release tests              |
@@ -264,7 +270,7 @@ The Compose file reads `.env` automatically and ignores `config.toml`. If you pr
 
 ### Verifying the image
 
-Each published image is keyless-signed with [Sigstore cosign](https://docs.sigstore.dev/) and ships a SLSA build-provenance attestation. Verify either:
+Each published image is keyless-signed with [Sigstore cosign](https://docs.sigstore.dev/) and ships a SLSA build-provenance attestation. Verify the attestation:
 
 ```bash
 gh attestation verify oci://ghcr.io/micschr0/gluco-hub:latest --owner micschr0
@@ -286,15 +292,26 @@ docker build -t gluco-hub:dev \
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — data flow, error codes, module map, Cargo features, config reference
 - [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) — CLI, endpoints, MQTT topics, metrics, env vars, troubleshooting
 - [`docs/EXTENDING.md`](./docs/EXTENDING.md) — how to add new sources or sinks
+- [`docs/VERIFICATION.md`](./docs/VERIFICATION.md) — verification runbook for the API, MQTT, and Clock View
+- [`docs/V3_VALIDATION.md`](./docs/V3_VALIDATION.md) — manual validation checklist for releases
 - [`config.example.toml`](./config.example.toml) · [`compose.example.yml`](./compose.example.yml) — config and Compose templates
-- [`DISCLAIMER.md`](./DISCLAIMER.md) · [`SECURITY.md`](./SECURITY.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`LICENSE`](./LICENSE)
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) · [`SUPPORT.md`](./SUPPORT.md)
+- [`DISCLAIMER.md`](./DISCLAIMER.md) · [`SECURITY.md`](./SECURITY.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`LICENSE`](./LICENSE) · [`NOTICE`](./NOTICE)
 
 ## Troubleshooting & feedback
 
-For common error codes and their fixes, see the [troubleshooting table](./docs/OPERATIONS.md#troubleshooting) in the operations runbook.
+For common error codes and their fixes, see the [troubleshooting table](./docs/OPERATIONS.md#troubleshooting) in the operations runbook. For questions about running the project, see [SUPPORT.md](./SUPPORT.md).
 
-Found a bug or have a question? [Open an issue](https://github.com/micschr0/gluco-hub-rs/issues) — include the error code (e.g. `LLU003`) and the output of `check-config` if the service fails to start.
+Found a bug or have a question? [Open an issue](https://github.com/micschr0/gluco-hub-rs/issues) — include the error code (e.g. `LLU003`) and the output of `check-config` if the service fails to start. Never include credentials, tokens, patient IDs, or glucose readings in a public issue.
 
 ## Contributing
 
-Please file bug reports and feature requests via [GitHub issues](https://github.com/micschr0/gluco-hub-rs/issues). Before opening a PR, read [DISCLAIMER.md](./DISCLAIMER.md) to ensure the change fits the project's intent. For adding new sources or sinks, see [docs/EXTENDING.md](./docs/EXTENDING.md). For security-sensitive reports, see [SECURITY.md](./SECURITY.md).
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a PR, including the development setup and pre-PR checks. File bugs and feature requests via the [GitHub issue templates](https://github.com/micschr0/gluco-hub-rs/issues/new/choose); keep secrets and health data out of issues. Before proposing a change, read [DISCLAIMER.md](./DISCLAIMER.md) to ensure it fits the project's scope. For adding new sources or sinks, see [docs/EXTENDING.md](./docs/EXTENDING.md). Participation is governed by [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md); for questions see [SUPPORT.md](./SUPPORT.md), and for security-sensitive reports use [SECURITY.md](./SECURITY.md) (never a public issue).
+
+## License
+
+gluco-hub-rs is free software licensed under the [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](./LICENSE).
+
+Copyright (C) 2026 micschr0. Third-party notices are recorded in [NOTICE](./NOTICE).
+
+**AGPL source-availability note:** if you modify gluco-hub-rs and make it available to users over a network, AGPL-3.0 section 13 requires you to offer those users the corresponding source code of your modified version under the same license. Self-hosting an unmodified release does not create additional source-offer obligations beyond the license terms. See [LICENSE](./LICENSE) for the full terms.

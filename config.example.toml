@@ -2,38 +2,47 @@
 #
 # Secrets are NEVER embedded here. Supply them via environment variables
 # using the `GLUCO_HUB__SECTION__KEY` pattern (double-underscore delimiters),
-# e.g. `GLUCO_HUB__SOURCE__LLU__PASSWORD=secret`. The LLU password additionally
-# supports `password_file = "/path/to/file"` for Docker/Podman secrets,
-# systemd `LoadCredential=`, and Kubernetes secret volumes.
+# e.g. `GLUCO_HUB__SOURCE__LLU__PASSWORD=secret`. Passwords additionally
+# support a `password_file` secret-file path (see [source.llu] below) for
+# Docker/Podman secrets, systemd `LoadCredential=`, and Kubernetes secret
+# volumes.
 #
 # Any non-secret value can also be overridden by an environment variable using
 # the same `GLUCO_HUB__SECTION__KEY` convention, e.g. `GLUCO_HUB__HTTP__BIND`.
+#
+# The optional [source.llu], [source.sources.*], [sink.nightscout], and
+# [sink.mqtt] blocks below are commented out so `scripts/smoke.sh` can run
+# credentials-free against this file. Uncomment the blocks you use and edit
+# the placeholders before running with real credentials.
 
 [http]
-# Master toggle for the embedded HTTP server (cache API + /healthz +
-# /metrics). Defaults to true. Set to false for MQTT-only deployments
-# (e.g. the Home Assistant add-on): the poller + sinks still run, but
-# no TCP listener is opened. Liveness is then observable via the
-# heartbeat file `<state.dir>/.alive.<source>` (touched after each source poll).
+# Master toggle for the embedded HTTP server (cache API, /healthz,
+# /metrics, /api/v1/status, and Clock View). Defaults to true. Set to false
+# for MQTT-only deployments (e.g. the Home Assistant add-on): the pollers +
+# sinks still run, but no TCP listener is opened. Liveness is then observable
+# via the heartbeat file `<state.dir>/.alive.<source>` (written after each
+# poll iteration).
 # enabled = true
-# Address the HTTP API listens on. Ignored when enabled = false.
-bind = "0.0.0.0:8080"
+# Address the HTTP API listens on. Ignored when enabled = false. The safe
+# local default is 127.0.0.1:8080; use 0.0.0.0:8080 inside a container.
+bind = "127.0.0.1:8080"
 # Optional: when set, /metrics, /glucose/*, and the Clock View data
 # endpoints (/clock/state, /clock/history, /clock/events) require auth.
 # /metrics and /glucose/* need `Authorization: Bearer <token>` where the
 # token equals GLUCO_HUB__HTTP__BEARER_TOKEN. Clock View data endpoints
 # accept that header OR a short-lived HttpOnly cookie (Path=/, Max-Age=300,
 # SameSite=Strict, Secure behind TLS/forwarded HTTPS) minted by
-# `/clock/session?token=<token>` (one-time exchange, redirects to /clock) or
+# `/clock/session?token=<token>` (one-time exchange, redirects to ../clock) or
 # by `/clock` when the Bearer header is present. The cookie cannot access
 # /glucose/* or /metrics, and the bearer is never embedded in HTML/JS/data
-# URLs. /healthz and the Clock View HTML shell (/clock, /) stay public.
-# Ignored (with a startup warning) when enabled = false.
-# (set GLUCO_HUB__HTTP__BEARER_TOKEN=<secret> in the environment to enable)
+# URLs. /healthz, /api/v1/status, and the Clock View HTML shell (/clock, /)
+# stay public. Ignored (with a startup warning) when enabled = false.
+# The `bearer_token` key is supplied via GLUCO_HUB__HTTP__BEARER_TOKEN=<secret>,
+# never in TOML.
 
 [poller]
-# How often the LibreLink Up source is polled, in seconds. LLU updates
-# every ~60 s; values below 30 are rejected to avoid rate-limiting.
+# How often sources are polled, in seconds. LLU updates every ~60 s;
+# values below 30 are rejected to avoid rate-limiting.
 interval_secs = 60
 
 # Optional: real LibreLink Up source. Requires the `source-llu` Cargo
@@ -44,27 +53,34 @@ interval_secs = 60
 # email = "you@example.com"
 # # Pick exactly one of the two for the password:
 # password_file = "/run/secrets/llu_password"  # 0600, owned by service user
-# # (or set GLUCO_HUB__SOURCE__LLU__PASSWORD=<secret> in the environment)
-# # Region: AE, AP, AU, CA, DE, EU, EU2, FR, JP, US, LA, RU, CN.
+# # (or set the `password` key via GLUCO_HUB__SOURCE__LLU__PASSWORD=<secret>
+# # in the environment; never put it in TOML)
+# # Region: AE, AP, AU, CA, CN, DE, EU, EU2, FR, JP, LA, RU, US.
 # region = "EU"
 # # Optional: pick a specific patient when the account has more than
-# # one linked. When absent, the first connection is used.
+# # one linked patient (1..=128 chars). When absent, the first
+# # connection is used.
 # # patient_id = "00000000-0000-0000-0000-000000000000"
 # # LibreLink Up app version sent in the `version` header. Defaults to
-# # the binary's pinned value. Override here, OR at runtime via the env
-# # var `GLUCO_HUB__SOURCE__LLU__VERSION=4.17.0`, when LibreView starts
-# # rejecting the default — no recompile required.
+# # the binary's pinned value (4.17.0). Override here, OR at runtime via
+# # the env var `GLUCO_HUB__SOURCE__LLU__VERSION=4.17.0`, when LibreView
+# # starts rejecting the default — no recompile required. Allowed
+# # characters are ASCII graphic or space (1..=32 chars).
 # # version = "4.17.0"
-# # IANA timezone of the patient. LLU returns timestamps in the patient's
-# # local wall-clock time, NOT UTC; without this hint the bridge cannot
-# # convert correctly and readings appear shifted by the local offset.
-# # Default `UTC` preserves prior (UTC-only-correct) behaviour.
+# # IANA timezone of the patient (1..=64 chars). LLU returns timestamps
+# # in the patient's local wall-clock time, NOT UTC; without this hint
+# # the bridge cannot convert correctly and readings appear shifted by
+# # the local offset. Default `UTC` preserves prior (UTC-only-correct)
+# # behaviour.
 # # timezone = "Europe/Berlin"
 #
 # Optional: multiple named LLU sources. Each key under
 # [source.sources.<name>] becomes the source name and must be 1..=21 ASCII
-# letters, digits, '-' or '_' (used in `.alive.<name>` heartbeat paths and
-# per-source MQTT client IDs/topic prefixes).
+# letters, digits, '-' or '_' (used in `.alive.<name>` heartbeat paths and,
+# when `per_source = true` on the MQTT sink, in per-source MQTT client IDs
+# and topic prefixes). Each entry accepts the same fields as [source.llu].
+# When [source.llu] is present, it wins and all [source.sources.*] entries
+# are ignored (a startup warning is logged).
 # [source.sources.kitchen]
 # email = "kitchen@example.com"
 # password_file = "/run/secrets/llu_kitchen_password"
@@ -73,28 +89,32 @@ interval_secs = 60
 # Optional: Nightscout sink. Requires the `sink-nightscout` Cargo
 # feature on the binary. Uncomment and fill in to push every batch of
 # readings to a self-hosted Nightscout instance.
-# Supply the API secret via the environment:
+# The `api_secret` key is supplied via the environment (never in TOML):
 #   GLUCO_HUB__SINK__NIGHTSCOUT__API_SECRET=<secret>
+# `base_url` must be http:// or https://; plaintext http is accepted only
+# for localhost/127.0.0.1/[::1].
 #
 # [sink.nightscout]
 # base_url = "https://nightscout.example.com"
+# device = "gluco-hub"        # optional; shows in NS UI source column
+# app = "gluco-hub"           # optional; NS app field on uploaded entries
 
-# Optional: MQTT v5 sink (V5). Requires the `sink-mqtt` Cargo feature
+# Optional: MQTT v5 sink. Requires the `sink-mqtt` Cargo feature
 # on the binary. Publishes:
 #   * one JSON payload per Reading to `<topic_prefix>/glucose`
 #     (schema `v: 1`),
 #   * a retained `<topic_prefix>/_health` marker driven by the broker's
 #     LWT (`{ "online": false, "v": 1 }`),
 #   * a retained `<topic_prefix>/_stats` snapshot refreshed every
-#     `stats_interval_secs` (uptime, publishes_total, errors,
-#     connects_total).
-# If your broker requires a password, set:
+#     `stats_interval_secs` (uptime, publishes_total, publish_errors_total,
+#     connects_total, optional last_*_ts_ms).
+# The `password` key is supplied via the environment (never in TOML):
 #   GLUCO_HUB__SINK__MQTT__PASSWORD=<secret>
 #
 # [sink.mqtt]
 # broker_host = "mqtt.example.com"
 # broker_port = 8883          # 1883 = plain MQTT, 8883 = MQTT-over-TLS
-# client_id   = "gluco-hub-1"
+# client_id   = "gluco-hub-1" # 1..=23 chars, [A-Za-z0-9_-]
 # username    = "cgmbridge"   # optional
 # topic_prefix = "gluco-hub/gluco-hub-1"
 # qos = 1                     # 0 | 1 | 2
@@ -103,16 +123,20 @@ interval_secs = 60
 # tls = true                  # false only for local plaintext brokers
 # include_patient_id = true   # set false to omit the patient field
 # stats_interval_secs = 60    # 5..=3600; how often _stats is refreshed
+# per_source = false          # true: one sink per source, suffixing
+#                             # client_id with `_<source>` (within 23 chars)
+#                             # and topic_prefix with `/<source>`
 #
-# mTLS (V5): set both files to present a client certificate during the
-# TLS handshake for mutual TLS auth (requires tls = true).
+# mTLS: set both files to present a client certificate during the TLS
+# handshake for mutual TLS auth (requires tls = true; both are required
+# together).
 # client_cert_file = "/path/to/client.crt"
 # client_key_file  = "/path/to/client.key"
-# Tailscale (V5): set to a MagicDNS name to resolve the broker's
-# tailnet IP via the local tailscaled daemon at startup. Requires
-# tls = false above -- a Tailscale-issued certificate has no IP SAN,
-# so TLS verification against the resolved IP always fails; Tailscale's
-# own WireGuard tunnel already encrypts the link.
+# Tailscale: set to a MagicDNS name to resolve the broker's tailnet IP via
+# the local tailscaled daemon at startup. Requires tls = false — a
+# Tailscale-issued certificate has no IP SAN, so TLS verification against
+# the resolved IP always fails; Tailscale's own WireGuard tunnel already
+# encrypts the link.
 # tailscale_hostname = "mqtt-broker"
 #
 # Home Assistant MQTT auto-discovery (opt-in). When `true`, the sink
@@ -130,12 +154,12 @@ interval_secs = 60
 
 # On-disk state — used by the dead-letter queue (one JSONL file per sink
 # at `<dir>/dlq/<sink>.jsonl`). In containers, mount a persistent volume
-# at this path so DLQ entries survive restarts.
+# at this path so DLQ entries survive restarts. Default `./state`.
 # [state]
 # dir = "./state"
 
 # Dead-letter queue. Failed sink pushes are persisted here and retried
 # on the next successful push attempt. Survives process restarts.
 # [dlq]
-# enabled = true        # set false to keep prior V2 behaviour (failures lost on restart)
-# max_entries = 10000   # per-sink hard cap; ~35 days at LLU's 5-min raster
+# enabled = true        # set false to disable persistence (failures lost on restart)
+# max_entries = 10000   # per-sink hard cap (100..=1000000); ~35 days at LLU's 5-min raster
