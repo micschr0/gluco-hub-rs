@@ -394,11 +394,26 @@ fn build_client(
         opts.set_credentials(user, pw);
     }
 
+    let mtls_files = match (
+        cfg.client_cert_file.as_deref(),
+        cfg.client_key_file.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => Some((cert, key)),
+        _ => {
+            return Err(MqttError::ClientCert {
+                message: "client_cert_file and client_key_file must both be set for mTLS".into(),
+            });
+        }
+    };
+    if mtls_files.is_some() && !cfg.tls {
+        return Err(MqttError::ClientCert {
+            message: "client_cert_file/client_key_file require tls = true".into(),
+        });
+    }
+
     if cfg.tls {
-        let tls = if let (Some(cert_path), Some(key_path)) = (
-            cfg.client_cert_file.as_deref(),
-            cfg.client_key_file.as_deref(),
-        ) {
+        let tls = if let Some((cert_path, key_path)) = mtls_files {
             // mTLS: build a custom ClientConfig with client certificate.
             let cert_pem = std::fs::read(cert_path).map_err(|e| MqttError::ClientCert {
                 message: format!("read client certificate {cert_path}: {e}"),
@@ -1331,6 +1346,42 @@ mod tests {
             .expect("certificate is not a key");
         assert!(matches!(error, super::MqttError::ClientCert { .. }));
         assert!(error.to_string().contains("no private key found"));
+    }
+
+    #[test]
+    fn mtls_rejects_cert_without_key() {
+        let (mut config, _files) = mtls_config(TLS_CERT, TLS_KEY);
+        config.client_key_file = None;
+        let error = build_client(&config, None)
+            .err()
+            .expect("cert without key must fail");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert_eq!(error.code(), "MQTT008");
+        assert!(error.to_string().contains("both be set"), "{error}");
+    }
+
+    #[test]
+    fn mtls_rejects_key_without_cert() {
+        let (mut config, _files) = mtls_config(TLS_CERT, TLS_KEY);
+        config.client_cert_file = None;
+        let error = build_client(&config, None)
+            .err()
+            .expect("key without cert must fail");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert_eq!(error.code(), "MQTT008");
+        assert!(error.to_string().contains("both be set"), "{error}");
+    }
+
+    #[test]
+    fn mtls_rejects_client_cert_when_tls_disabled() {
+        let (mut config, _files) = mtls_config(TLS_CERT, TLS_KEY);
+        config.tls = false;
+        let error = build_client(&config, None)
+            .err()
+            .expect("mTLS with tls=false must fail");
+        assert!(matches!(error, super::MqttError::ClientCert { .. }));
+        assert_eq!(error.code(), "MQTT008");
+        assert!(error.to_string().contains("require tls = true"), "{error}");
     }
 
     fn one_reading() -> Reading {
