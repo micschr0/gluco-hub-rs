@@ -222,6 +222,7 @@ mod tests {
             if *self.fail.lock().unwrap() {
                 return Err(CoreError::Sink {
                     message: "test induced failure".into(),
+                    status: None,
                 });
             }
             self.seen.lock().unwrap().push(readings.to_vec());

@@ -1156,6 +1156,7 @@ mod tests {
             if let Some(code) = self.fail_with {
                 return Err(CoreError::Sink {
                     message: format!("[{}] simulated failure", code),
+                    status: None,
                 });
             }
             Ok(())

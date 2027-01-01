@@ -298,6 +298,7 @@ impl Sink for MqttSink {
                         message: format!("serialise reading: {e}"),
                     }
                     .to_string(),
+                    status: None,
                 }
             })?;
             let bytes = Bytes::from(bytes);
@@ -336,6 +337,7 @@ impl Sink for MqttSink {
                     .record_publish_error();
                 return Err(CoreError::Sink {
                     message: e.to_string(),
+                    status: None,
                 });
             }
             confirmed.insert(key, bytes);

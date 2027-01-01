@@ -6,7 +6,8 @@
 //! `error_code` ("NS001"…"NS006") to survive into metrics labels. We
 //! embed the code as a `[NSxxx]` prefix in `CoreError::Sink::message`
 //! so the poll-loop fan-out can extract it without coupling to NS
-//! types.
+//! types, and preserve the HTTP status in `CoreError::Sink::status` so
+//! the DLQ can classify 400/422, 413 and other statuses explicitly.
 //!
 //! No client-side dedup here: `SinkRouter` (the caller) already filters
 //! each batch down to readings strictly newer than that *source's own*
@@ -45,12 +46,19 @@ impl Sink for NightscoutSink {
         if readings.is_empty() {
             return Ok(());
         }
-        self.client
-            .post_entries(readings)
-            .await
-            .map_err(|e| CoreError::Sink {
+        self.client.post_entries(readings).await.map_err(|e| {
+            let status = match &e {
+                super::client::NsError::Status { status }
+                | super::client::NsError::Retryable { status } => Some(*status),
+                super::client::NsError::Unauthorized => Some(401),
+                super::client::NsError::Forbidden => Some(403),
+                _ => None,
+            };
+            CoreError::Sink {
                 message: e.to_string(),
-            })
+                status,
+            }
+        })
     }
 }
 
@@ -109,9 +117,10 @@ mod tests {
             .push(&[one_reading()])
             .await
             .unwrap_err();
-        let CoreError::Sink { message } = err else {
+        let CoreError::Sink { message, status } = err else {
             panic!("expected CoreError::Sink");
         };
+        assert_eq!(status, Some(502));
         assert!(message.starts_with("[NS004]"), "got: {message}");
     }
 
@@ -127,9 +136,10 @@ mod tests {
             .push(&[one_reading()])
             .await
             .unwrap_err();
-        let CoreError::Sink { message } = err else {
+        let CoreError::Sink { message, status } = err else {
             panic!("expected CoreError::Sink");
         };
+        assert_eq!(status, Some(401));
         assert!(message.starts_with("[NS002]"), "got: {message}");
     }
 
@@ -145,10 +155,32 @@ mod tests {
             .push(&[one_reading()])
             .await
             .unwrap_err();
-        let CoreError::Sink { message } = err else {
+        let CoreError::Sink { message, status } = err else {
             panic!("expected CoreError::Sink");
         };
+        assert_eq!(status, Some(403));
         assert!(message.starts_with("[NS006]"), "got: {message}");
+    }
+
+    #[tokio::test]
+    async fn push_status_errors_preserve_http_status_and_ns003_code() {
+        for expected in [400u16, 413, 422, 302, 404] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/v1/entries"))
+                .respond_with(ResponseTemplate::new(expected))
+                .mount(&server)
+                .await;
+            let err = build_sink(&server)
+                .push(&[one_reading()])
+                .await
+                .unwrap_err();
+            let CoreError::Sink { message, status } = err else {
+                panic!("expected CoreError::Sink");
+            };
+            assert_eq!(status, Some(expected));
+            assert!(message.starts_with("[NS003]"), "got: {message}");
+        }
     }
 
     #[tokio::test]
