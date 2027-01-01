@@ -84,7 +84,7 @@ http-body-util = "0.1"
 # MQTT mTLS test identities; reuse the existing AWS-LC provider and rcgen's ASN.1 reader.
 aws-lc-rs = { version = "1.19", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-yasna = "0.6"
+yasna = "0.7"
 
 # Dev-dependencies used only by feature-gated tests (wiremock, rcgen, yasna,
 # aws-lc-rs) are reported as unused under --no-default-features by Cargo 1.100's
