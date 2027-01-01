@@ -253,14 +253,19 @@ Inspect: `wc -l ./state/dlq/*.jsonl` (counts pending readings per sink).
 Metrics: the `cgm_dlq_*` counters and `cgm_dlq_size` gauge in the
 [metrics table](#metrics).
 
-Nightscout auth failures (`[NS002]`/`[NS006]`) are retryable: the queue
-keeps draining once credentials/permissions are fixed. A fatal payload
-rejection (`[NS003]`) is not re-queued. A repeatedly rejected fresh batch
-is isolated into `<state_dir>/dlq/<sink>.poison.jsonl` after three
-consecutive rejections without parking healthy queued entries; queued
-entries rejected on their own are parked after three failures. The
-service never reads that file back, so inspect and delete it once the
-cause is fixed. On Unix the poison file is kept owner-only (`0600`).
+Nightscout auth failures (`[NS002]`/`[NS006]`), redirects, 404, 5xx/429
+and transport errors are retryable: the queue keeps draining once the
+cause is fixed, without counting rejections or shrinking packets. Only
+HTTP 400/422 are content rejections: a rejected multi-reading packet is
+retried in halved packets without counting anyone, and a reading is
+discarded into `<state_dir>/dlq/<sink>.poison.jsonl` only after three
+singleton 400/422 rejections of the same unchanged reading version
+(glucose value and trend), counted in `cgm_dlq_poisoned_total`. Valid
+readings in a rejected packet are never discarded. HTTP 413 shrinks
+multi-reading packets and defers singletons with a warning. Rejection
+counters and packet progress are in-memory only. The service never reads
+the poison file back, so inspect and delete it once the cause is fixed.
+On Unix the poison file is kept owner-only (`0600`).
 
 Clear a stuck queue manually: stop the service, `rm
 ./state/dlq/<sink>.jsonl`, restart. The watermark in `SinkRouter` is

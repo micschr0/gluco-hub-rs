@@ -587,6 +587,89 @@ mod dlq_e2e {
         );
     }
 
+    /// A singleton HTTP 400 content rejection is counted per reading; after
+    /// three polls it is discarded into the poison file and the router
+    /// watermark advances past it. Healthy readings continue to flow.
+    #[tokio::test]
+    async fn singleton_400_is_poisoned_and_watermark_advances() {
+        let server = MockServer::start().await;
+        let rejecting = Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .and(header("api-secret", API_SECRET_SHA1))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(3)
+            .mount_as_scoped(&server)
+            .await;
+
+        let state = TempDir::new().unwrap();
+        let poison = state.path().join("dlq").join("nightscout.poison.jsonl");
+        let router = build_layered_sink(&server, state.path(), 1000);
+        let batch = vec![reading_at(1_700_000_100, 110.0)];
+
+        for attempt in 1..=2 {
+            crate::fan_out_to_sinks(
+                std::slice::from_ref(&router),
+                "llu",
+                &batch,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                router.watermark("llu").is_none(),
+                "attempt {attempt} must not advance watermark"
+            );
+            assert!(!poison.exists(), "attempt {attempt}");
+        }
+        crate::fan_out_to_sinks(
+            std::slice::from_ref(&router),
+            "llu",
+            &batch,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(1_700_000_100),
+            "discarding the bad singleton advances the watermark"
+        );
+        assert_eq!(std::fs::read_to_string(&poison).unwrap().lines().count(), 1);
+
+        drop(rejecting);
+        Mock::given(method("POST"))
+            .and(path("/api/v1/entries"))
+            .and(header("api-secret", API_SECRET_SHA1))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let next = vec![reading_at(1_700_000_200, 120.0)];
+        crate::fan_out_to_sinks(
+            std::slice::from_ref(&router),
+            "llu",
+            &next,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            router.watermark("llu").map(Timestamp::unix_seconds),
+            Some(1_700_000_200)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&poison).unwrap().lines().count(),
+            1,
+            "poisoned reading is never re-sent"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let last_post = requests
+            .iter()
+            .rev()
+            .find(|r| r.method.as_str() == "POST")
+            .expect("POST recorded");
+        let body: serde_json::Value = serde_json::from_slice(&last_post.body).unwrap();
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["date"], 1_700_000_200_000_i64);
+    }
+
     /// During an extended outage the DLQ must cap at `max_entries` by
     /// evicting the oldest readings. This is the only E2E test in the
     /// file that uses a non-default cap — value 3 with 5 readings makes

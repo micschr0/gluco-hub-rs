@@ -6,7 +6,7 @@ use crate::Timestamp;
 use crate::error::CoreError;
 
 /// Trend arrow reported by a CGM. Fixed set — never accept raw strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum Trend {
     DoubleUp,

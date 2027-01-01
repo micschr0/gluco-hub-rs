@@ -84,11 +84,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /clock/session?token=<bearer>` exchange; long-lived displays renew it
   automatically and show an expired-session overlay on HTTP 401 instead of
   reconnecting forever.
-- **DLQ: fatal sink errors no longer poison the queue** — terminally rejected
-  pushes (`[NS003]`, e.g. HTTP 400) no longer enqueue the batch;
-  already-queued entries are parked into `dlq/<sink>.poison.jsonl` after 3
-  consecutive fatal failures (counted in `cgm_dlq_poisoned_total`), so fresh
-  readings keep flowing.
+- **DLQ: only individually rejected readings are discarded** — content
+  rejections are classified per unchanged reading version
+  `(timestamp, source_id, patient_id, glucose, trend)` from the HTTP status
+  (400/422 only): rejected multi-reading packets are halved for later polls
+  without counting anyone, singleton rejections count once, and a reading is
+  moved to `dlq/<sink>.poison.jsonl` (`cgm_dlq_poisoned_total`) only after
+  three unchanged rejections so valid readings in a rejected packet are
+  never discarded. HTTP 413 shrinks multi-reading packets and defers
+  singletons without counting or discarding; redirects, auth 401/403, 404,
+  5xx/429 and transport errors remain retryable. Counters and split progress
+  are in-memory and reset on content correction or restart.
 - **DLQ: chunked, cancellation-safe drain** — large queues drain in chunks of
   500 with the remainder re-persisted after every chunk, so the poll loop's
   per-sink push timeout can no longer starve a big DLQ of all progress.
@@ -124,10 +130,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fixed.
 - **Nightscout 403 has a distinct auth error code** — HTTP 403 now
   reports `[NS006]` instead of the fatal payload-rejection `[NS003]`.
-- **DLQ: repeatedly rejected batches are isolated** — a fatal rejection
-  of fresh readings no longer parks healthy queued entries; after three
-  consecutive rejections only the fresh batch is parked, and the push
-  succeeds so the router watermark advances.
 - **`/glucose/latest` is never cached** — both 200 readings and 503
   `API001` responses now send `Cache-Control: no-store`.
 - **Clock View honors custom thresholds** — zone coloring uses the

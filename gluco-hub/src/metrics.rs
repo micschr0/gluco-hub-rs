@@ -141,9 +141,8 @@ fn describe_all() {
     );
     describe_counter!(
         COUNTER_DLQ_POISONED,
-        "Number of queued readings parked into a sink's poison file \
-        after repeated fatal (non-retryable) push failures; labelled \
-        by sink"
+        "Number of readings discarded into a sink's poison file after \
+        three singleton HTTP 400/422 content rejections; labelled by sink"
     );
     describe_gauge!(
         GAUGE_DLQ_SIZE,

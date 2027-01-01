@@ -229,7 +229,9 @@ impl NightscoutClient {
     ///   backoff (200 ms, 400 ms). The final failure surfaces with
     ///   the same status as the last attempt.
     /// - Anything else (including redirects, which are never followed) →
-    ///   `NsError::Status { status }` (terminal payload rejection).
+    ///   `NsError::Status { status }`. `NightscoutSink` preserves the
+    ///   HTTP status so the DLQ treats only 400/422 as content rejections,
+    ///   413 as packet-too-large, and all other statuses as retryable.
     ///
     /// Each retry increments
     /// `cgm_sink_post_retry_total{sink="nightscout", attempt=N}`. No
