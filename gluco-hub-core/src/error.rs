@@ -18,7 +18,11 @@ pub enum CoreError {
     Source { message: String },
 
     #[error("[CORE004] sink error: {message}")]
-    Sink { message: String },
+    Sink {
+        message: String,
+        /// HTTP status when the sink failed on an HTTP response.
+        status: Option<u16>,
+    },
 }
 
 impl CoreError {

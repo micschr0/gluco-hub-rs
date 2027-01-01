@@ -91,9 +91,15 @@ impl Sink for WebhookSink {
             .json(readings)
             .send()
             .await
-            .map_err(|e| CoreError::Sink { message: WebhookError::Transport(e.to_string()).to_string() })?
+            .map_err(|e| CoreError::Sink {
+                message: WebhookError::Transport(e.to_string()).to_string(),
+                status: None,
+            })?
             .error_for_status()
-            .map_err(|e| CoreError::Sink { message: WebhookError::Transport(e.to_string()).to_string() })?;
+            .map_err(|e| CoreError::Sink {
+                message: WebhookError::Transport(e.to_string()).to_string(),
+                status: e.status().map(|status| status.as_u16()),
+            })?;
         Ok(())
     }
 }
@@ -257,7 +263,7 @@ async fn webhook_sink_posts_readings() {
 
 ## Conventions
 
-- **Errors**: wrap integration failures in `CoreError::Sink` / `CoreError::Source` and give the inner error a stable `[XXXNNN]` prefix (for example `[NS001]`, `[MQTT001]`, `[WH001]`) in its `Display` message. The inner code stays in the wrapped error text, while the runtime fan-out log and metric label currently extract the outer `CORE003`/`CORE004` wrapper prefix.
+- **Errors**: wrap integration failures in `CoreError::Sink` / `CoreError::Source` and give the inner error a stable `[XXXNNN]` prefix (for example `[NS001]`, `[MQTT001]`, `[WH001]`) in its `Display` message. Set `CoreError::Sink::status` to the HTTP status when the failure came from an HTTP response so the DLQ can classify 400/422, 413 and other statuses explicitly (`None` for transport/timeouts). The inner code stays in the wrapped error text, while the runtime fan-out log and metric label currently extract the outer `CORE003`/`CORE004` wrapper prefix.
 - **Logs**: emit `tracing` events with structured fields — never log secrets, tokens, patient IDs, or glucose readings.
 - **Idempotency**: the poller may retry `push()` after timeouts or restarts; make sinks idempotent or rely on the destination's deduplication.
 - **Validation**: validate config at startup via `validator`, not at push time.

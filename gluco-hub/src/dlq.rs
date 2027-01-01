@@ -25,33 +25,37 @@
 //!
 //! # Failure classification & poison entries
 //!
-//! Push errors are split into **retryable** (transport, 5xx/429, auth
-//! `[NS002]`/`[NS006]`, MQTT — enqueue and retry next cycle) and
-//! **fatal** (Nightscout rejected the payload terminally: `[NS003]`
-//! unexpected status such as 400). Classification is by the `[code]`
-//! prefix of `CoreError::Sink::message` — the same convention `main.rs`
-//! and the dryrun exit tables rely on — because the `Sink` trait's error
-//! type carries no structured retryable flag. On a fatal failure:
+//! Push errors are classified from the explicit HTTP status on
+//! `CoreError::Sink` (set by `NightscoutSink`; transport, timeouts and
+//! MQTT errors carry no status):
 //!
-//! - the incoming batch is **not** enqueued. Nothing is silently lost:
-//!   the `SinkRouter` watermark does not advance on error, so the same
-//!   readings are replayed from the in-memory cache on the next cycle.
-//! - entries that were already queued are kept. A fatal rejection of a
-//!   fresh batch does not increment their failed-attempt streak, and
-//!   after [`FATAL_PARK_THRESHOLD`] consecutive rejections of fresh
-//!   batches those fresh readings are isolated into
-//!   `<queue>.poison.jsonl` and the push returns `Ok` so the watermark
-//!   advances past them; healthy queued entries stay active.
-//! - when the failed set contains only already-queued entries, after
-//!   [`FATAL_PARK_THRESHOLD`] consecutive fatal push failures they are
-//!   parked into `<queue>.poison.jsonl` next to the queue file and
-//!   removed from the active queue (`cgm_dlq_poisoned_total`).
+//! - **HTTP 400/422 — content rejection.** A rejected multi-reading
+//!   packet counts nobody: its readings stay queued and the packet size
+//!   remembered for every unchanged reading version in it is halved for
+//!   later polls. A singleton rejection counts once for that reading
+//!   version `(timestamp, source_id, patient_id, glucose, trend)`; after
+//!   [`REJECTION_THRESHOLD`] singleton rejections the reading is appended
+//!   to `<queue>.poison.jsonl` (`cgm_dlq_poisoned_total`) and removed
+//!   from the active queue. If the failed set is fully resolved by that
+//!   discard the push returns `Ok` so the watermark advances; otherwise
+//!   it returns `Err`. A poison write failure keeps the reading queued.
+//! - **HTTP 413 — packet too large.** Never counted and never discarded:
+//!   a multi-reading packet shrinks like a content rejection; a singleton
+//!   is deferred with a warning and the run returns `Err`.
+//! - **Everything else** (redirects 3xx, auth 401/403 `[NS002]`/`[NS006]`,
+//!   404, 5xx, 429, transport, timeout, other statuses) is
+//!   retryable/transient: readings stay queued with no rejection count and
+//!   no packet shrink.
+//!
+//! A corrected reading (same timestamp/source/patient, different glucose
+//! or trend) replaces the old queued version and starts with fresh
+//! counters and packet size. Counters and packet-size split progress are
+//! in-memory only and pruned for delivered, discarded and corrected
+//! versions; they are lost on restart.
 //!
 //! The poison file is an operator artifact — never read back by the
 //! service; on Unix it is created and kept owner-only (`0600`) because
-//! entries contain patient IDs and glucose readings. The fatal-failure
-//! streaks are in-memory only; a restart grants another
-//! `FATAL_PARK_THRESHOLD` attempts, which is harmless.
+//! entries contain patient IDs and glucose readings.
 //!
 //! # Chunked, cancellation-safe drain
 //!
@@ -68,12 +72,13 @@
 //! batch entries are replayed via the watermark; re-pushing an
 //! already-delivered chunk is safe because sinks are idempotent).
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use gluco_hub_core::{CoreError, Reading, Sink};
+use gluco_hub_core::{CoreError, Reading, Sink, Trend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -86,13 +91,52 @@ use crate::metrics;
 /// timing out on one giant POST.
 const DRAIN_CHUNK_SIZE: usize = 500;
 
-/// Consecutive fatal push failures tolerated while entries are queued
-/// before the queue is parked into the poison file.
-const FATAL_PARK_THRESHOLD: u32 = 3;
+/// Individual singleton content rejections before an unchanged reading
+/// version is discarded into the poison file.
+const REJECTION_THRESHOLD: u32 = 3;
 
-/// Dedup key: `(timestamp, source_id, patient_id)` — same key
-/// `merge_dedup` builds, owned so it can live in a set across awaits.
-type EntryKey = (gluco_hub_core::Timestamp, String, String);
+/// Identity plus content of one reading version. Corrected content is a
+/// fresh version with its own rejection count and packet-size progress.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VersionKey {
+    timestamp: gluco_hub_core::Timestamp,
+    source_id: String,
+    patient_id: String,
+    glucose_bits: u64,
+    trend: Trend,
+}
+
+fn version_key(r: &Reading) -> VersionKey {
+    VersionKey {
+        timestamp: r.timestamp,
+        source_id: r.source_id.as_str().to_string(),
+        patient_id: r.patient_id.as_str().to_string(),
+        glucose_bits: r.glucose.get().to_bits(),
+        trend: r.trend,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinkFailureKind {
+    Retryable,
+    ContentRejected,
+    PacketTooLarge,
+}
+
+fn classify_sink_error(err: &CoreError) -> SinkFailureKind {
+    let CoreError::Sink {
+        status: Some(status),
+        ..
+    } = err
+    else {
+        return SinkFailureKind::Retryable;
+    };
+    match status {
+        400 | 422 => SinkFailureKind::ContentRejected,
+        413 => SinkFailureKind::PacketTooLarge,
+        _ => SinkFailureKind::Retryable,
+    }
+}
 
 /// Bounds + serialization wrapper for one persisted reading entry.
 /// Versioned via `v` so a future schema bump can deserialize old files
@@ -108,21 +152,28 @@ struct DlqEntry {
 struct DlqState {
     /// In-memory mirror of the on-disk queue, sorted oldest-first.
     queue: Vec<Reading>,
-    /// Consecutive push cycles that ended in a *fatal* error while only
-    /// previously-queued entries were present. Reset on success or after
-    /// parking. Not persisted across restarts (see module docs).
-    fatal_streak: u32,
-    /// Consecutive fatal rejections of a fresh batch while queued entries
-    /// were preserved. Reset on success, when only queued entries fail,
-    /// or after isolating the batch into poison.
-    rejected_batch_streak: u32,
+    /// Singleton 400/422 rejection count per unchanged reading version.
+    rejections: HashMap<VersionKey, u32>,
+    /// Maximum packet size reached per unchanged reading version after a
+    /// rejected multi-reading packet. In-memory only (see module docs).
+    packet_limits: HashMap<VersionKey, usize>,
+}
+
+impl DlqState {
+    /// Drop counters and split progress for versions no longer waiting in
+    /// the active queue (delivered, discarded, corrected or evicted).
+    fn prune_version_state(&mut self) {
+        let active: HashSet<VersionKey> = self.queue.iter().map(version_key).collect();
+        self.rejections.retain(|key, _| active.contains(key));
+        self.packet_limits.retain(|key, _| active.contains(key));
+    }
 }
 
 pub struct DlqSink {
     inner: Arc<dyn Sink>,
     name: &'static str,
     file_path: PathBuf,
-    /// Sidecar file for entries parked after repeated fatal rejections.
+    /// Sidecar file for readings discarded after repeated content rejections.
     poison_path: PathBuf,
     max_entries: usize,
     delivery_timeout: Option<std::time::Duration>,
@@ -224,8 +275,8 @@ impl DlqSink {
             delivery_timeout: None,
             state: Arc::new(Mutex::new(DlqState {
                 queue,
-                fatal_streak: 0,
-                rejected_batch_streak: 0,
+                rejections: HashMap::new(),
+                packet_limits: HashMap::new(),
             })),
             shared_depth,
             storage_generation: Arc::new(AtomicU64::new(0)),
@@ -343,25 +394,90 @@ impl DlqSink {
         state: &mut DlqState,
         err: CoreError,
         remaining: Vec<Reading>,
+        failed_packet_len: usize,
         pre_queue_len: usize,
-        pre_keys: &std::collections::HashSet<EntryKey>,
     ) -> Result<(), CoreError> {
-        let fatal = is_fatal_sink_error(&err);
-        let (mut new_queue, fresh_batch) = if fatal {
-            // Never enqueue a terminally-rejected batch. Keep already queued
-            // entries apart from fresh batch readings so a rejected fresh
-            // batch cannot poison healthy queued entries.
-            let (queued, fresh): (Vec<Reading>, Vec<Reading>) = remaining
-                .into_iter()
-                .partition(|r| pre_keys.contains(&entry_key(r)));
-            (queued, fresh)
-        } else {
-            (remaining, Vec::new())
-        };
+        let kind = classify_sink_error(&err);
+        state.queue = remaining;
+        state.prune_version_state();
+        let mut resolved_by_discard = false;
+        match kind {
+            SinkFailureKind::Retryable => {}
+            SinkFailureKind::PacketTooLarge if failed_packet_len == 1 => {
+                warn!(
+                    sink = self.name,
+                    "dlq: singleton reading rejected as too large (413), keeping for retry"
+                );
+            }
+            SinkFailureKind::PacketTooLarge => {
+                shrink_packet_limits(&mut state.packet_limits, &state.queue[..failed_packet_len]);
+                warn!(
+                    sink = self.name,
+                    packet_len = failed_packet_len,
+                    "dlq: packet rejected as too large (413), retrying later in smaller packets"
+                );
+            }
+            SinkFailureKind::ContentRejected if failed_packet_len > 1 => {
+                shrink_packet_limits(&mut state.packet_limits, &state.queue[..failed_packet_len]);
+                warn!(
+                    sink = self.name,
+                    packet_len = failed_packet_len,
+                    "dlq: multi-reading packet rejected, retrying later in smaller packets"
+                );
+            }
+            SinkFailureKind::ContentRejected => {
+                let reading = state.queue[0].clone();
+                let key = version_key(&reading);
+                let rejections = {
+                    let count = state.rejections.entry(key.clone()).or_insert(0);
+                    *count = (*count + 1).min(REJECTION_THRESHOLD);
+                    *count
+                };
+                if rejections >= REJECTION_THRESHOLD {
+                    let poison_path = self.poison_path.clone();
+                    let entry = reading.clone();
+                    let appended = self
+                        .run_storage(move || append_poison(&poison_path, &[entry]))
+                        .await
+                        .unwrap_or_else(|| {
+                            Err(std::io::Error::other("dlq poison storage task failed"))
+                        });
+                    match appended {
+                        Ok(()) => {
+                            warn!(
+                                sink = self.name,
+                                rejections,
+                                path = %self.poison_path.display(),
+                                "dlq: discarded repeatedly rejected reading into poison file"
+                            );
+                            ::metrics::counter!(metrics::COUNTER_DLQ_POISONED, "sink" => self.name)
+                                .increment(1);
+                            state.rejections.remove(&key);
+                            state.packet_limits.remove(&key);
+                            state.queue.remove(0);
+                            resolved_by_discard = true;
+                        }
+                        Err(io_err) => {
+                            warn!(
+                                sink = self.name,
+                                error = %io_err,
+                                "dlq: failed to write poison file, keeping reading for retry"
+                            );
+                        }
+                    }
+                } else {
+                    debug!(
+                        sink = self.name,
+                        rejections, "dlq: singleton reading rejected"
+                    );
+                }
+            }
+        }
 
-        let capped = enforce_cap(new_queue, self.max_entries);
+        let capped = enforce_cap(std::mem::take(&mut state.queue), self.max_entries);
         let evicted = capped.1;
-        new_queue = capped.0;
+        state.queue = capped.0;
+        state.prune_version_state();
         if evicted > 0 {
             warn!(
                 sink = self.name,
@@ -373,93 +489,6 @@ impl DlqSink {
                 .increment(evicted as u64);
         }
 
-        let mut isolated_rejected_batch = false;
-        if fatal && !fresh_batch.is_empty() {
-            // The fresh batch was rejected. Leave healthy queued entries
-            // and their fatal streak alone; after repeated rejections park
-            // only the fresh batch and return Ok so the router watermark
-            // advances instead of replaying it forever.
-            state.rejected_batch_streak += 1;
-            if state.rejected_batch_streak >= FATAL_PARK_THRESHOLD {
-                let parked = fresh_batch.len();
-                let poison_path = self.poison_path.clone();
-                let entries = fresh_batch;
-                let appended = self
-                    .run_storage(move || append_poison(&poison_path, &entries))
-                    .await
-                    .unwrap_or_else(|| {
-                        Err(std::io::Error::other("dlq poison storage task failed"))
-                    });
-                match appended {
-                    Ok(()) => {
-                        warn!(
-                            sink = self.name,
-                            parked,
-                            fatal_attempts = state.rejected_batch_streak,
-                            path = %self.poison_path.display(),
-                            "dlq: isolated repeatedly rejected batch into poison file"
-                        );
-                        ::metrics::counter!(metrics::COUNTER_DLQ_POISONED, "sink" => self.name)
-                            .increment(parked as u64);
-                        state.rejected_batch_streak = 0;
-                        isolated_rejected_batch = true;
-                    }
-                    Err(io_err) => {
-                        warn!(
-                            sink = self.name,
-                            error = %io_err,
-                            "dlq: failed to write poison file, keeping rejected batch for retry"
-                        );
-                    }
-                }
-            }
-        } else if fatal {
-            state.rejected_batch_streak = 0;
-            if new_queue.is_empty() {
-                state.fatal_streak = 0;
-            } else {
-                state.fatal_streak += 1;
-                if state.fatal_streak >= FATAL_PARK_THRESHOLD {
-                    let parked = new_queue.len();
-                    let poison_path = self.poison_path.clone();
-                    let entries = new_queue.clone();
-                    let appended = self
-                        .run_storage(move || append_poison(&poison_path, &entries))
-                        .await
-                        .unwrap_or_else(|| {
-                            Err(std::io::Error::other("dlq poison storage task failed"))
-                        });
-                    match appended {
-                        Ok(()) => {
-                            warn!(
-                                sink = self.name,
-                                parked,
-                                fatal_attempts = state.fatal_streak,
-                                path = %self.poison_path.display(),
-                                "dlq: parked entries into poison file after repeated fatal rejections"
-                            );
-                            ::metrics::counter!(metrics::COUNTER_DLQ_POISONED, "sink" => self.name)
-                                .increment(parked as u64);
-                            new_queue = Vec::new();
-                            state.fatal_streak = 0;
-                        }
-                        Err(io_err) => {
-                            // Keep the entries queued rather than dropping
-                            // them silently; parking is retried next cycle.
-                            warn!(
-                                sink = self.name,
-                                error = %io_err,
-                                "dlq: failed to write poison file, keeping entries queued"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Retryable errors leave the streaks untouched: an intermittent 503
-        // between fatal rejections must not reset progress toward parking.
-
-        state.queue = new_queue;
         if state.queue.is_empty() {
             self.remove_queue_file().await;
         } else {
@@ -486,10 +515,10 @@ impl DlqSink {
             sink = self.name,
             queue_size = new_len,
             newly_enqueued,
-            fatal,
+            failure = ?kind,
             "dlq: sink failed, queue persisted"
         );
-        if isolated_rejected_batch {
+        if resolved_by_discard {
             Ok(())
         } else {
             Err(err)
@@ -513,8 +542,6 @@ impl Sink for DlqSink {
         // The cap is enforced only when persisting after a failure; the
         // batch delivered in this cycle is never trimmed.
         let pre_queue_len = guard.queue.len();
-        let pre_keys: std::collections::HashSet<EntryKey> =
-            guard.queue.iter().map(entry_key).collect();
         let final_set = merge_dedup(&guard.queue, batch);
 
         // If the merged set is empty, there's nothing to push and
@@ -522,8 +549,8 @@ impl Sink for DlqSink {
         // is empty and the SinkRouter filter happened to drop everything.
         if final_set.is_empty() {
             guard.queue = Vec::new();
-            guard.fatal_streak = 0;
-            guard.rejected_batch_streak = 0;
+            guard.rejections.clear();
+            guard.packet_limits.clear();
             // Best-effort cleanup of any stale file from a prior run.
             self.remove_queue_file().await;
             return Ok(());
@@ -537,8 +564,9 @@ impl Sink for DlqSink {
         // ever re-deliver (idempotent sinks), never lose.
         let total = final_set.len();
         guard.queue = final_set;
+        guard.prune_version_state();
         while !guard.queue.is_empty() {
-            let n = guard.queue.len().min(DRAIN_CHUNK_SIZE);
+            let n = next_packet_len(&guard.queue, &guard.packet_limits);
             let push = self.inner.push(&guard.queue[..n]);
             let result = if let Some(timeout) = self.delivery_timeout {
                 tokio::time::timeout(timeout, push)
@@ -546,6 +574,7 @@ impl Sink for DlqSink {
                     .unwrap_or_else(|_| {
                         Err(CoreError::Sink {
                             message: "[TIMEOUT] sink delivery timed out".into(),
+                            status: None,
                         })
                     })
             } else {
@@ -554,12 +583,13 @@ impl Sink for DlqSink {
             if let Err(e) = result {
                 let remaining = std::mem::take(&mut guard.queue);
                 return self
-                    .handle_failed_push(&mut guard, e, remaining, pre_queue_len, &pre_keys)
+                    .handle_failed_push(&mut guard, e, remaining, n, pre_queue_len)
                     .await;
             }
             // Chunk delivered — persist the shrunk remainder before the
             // next delivery await so cancellation cannot roll progress back.
             guard.queue.drain(..n);
+            guard.prune_version_state();
             if guard.queue.is_empty() {
                 self.remove_queue_file().await;
             } else {
@@ -586,21 +616,9 @@ impl Sink for DlqSink {
             drained = total,
             "dlq: push succeeded, queue clear"
         );
-        guard.fatal_streak = 0;
-        guard.rejected_batch_streak = 0;
         self.update_depth(pre_queue_len, 0);
         Ok(())
     }
-}
-
-/// Dedup key for one reading — see `merge_dedup` for why `source_id`
-/// is part of the key.
-fn entry_key(r: &Reading) -> EntryKey {
-    (
-        r.timestamp,
-        r.source_id.as_str().to_string(),
-        r.patient_id.as_str().to_string(),
-    )
 }
 
 /// Remove the queue file, tolerating "already gone".
@@ -612,18 +630,29 @@ fn remove_file_best_effort(path: &std::path::Path, name: &'static str) {
     }
 }
 
-/// `true` when the sink rejected the push payload terminally — retrying
-/// the same payload can never succeed. Matched on the `[code]` message
-/// prefix (see module docs): only `NS003` (unexpected status, e.g. 400
-/// for a rejected payload). Everything else — transport, auth (`NS002`,
-/// `NS006`), 5xx/429 (`NS004`), MQTT errors, timeouts, unknown codes —
-/// stays retryable, the safe default for a queue whose job is to survive
-/// outages and operator credential fixes.
-fn is_fatal_sink_error(err: &CoreError) -> bool {
-    let CoreError::Sink { message } = err else {
-        return false;
-    };
-    message.starts_with("[NS003]")
+/// Next packet size: at most `DRAIN_CHUNK_SIZE` and never above the
+/// remembered split limit of any reading included in the packet.
+fn next_packet_len(queue: &[Reading], limits: &HashMap<VersionKey, usize>) -> usize {
+    let mut n = queue.len().min(DRAIN_CHUNK_SIZE);
+    let mut checked = 0;
+    while checked < n {
+        if let Some(limit) = limits.get(&version_key(&queue[checked])) {
+            n = n.min((*limit).max(1));
+        }
+        checked += 1;
+    }
+    n.max(1)
+}
+
+/// Remember half the rejected packet size for every reading version in it.
+fn shrink_packet_limits(limits: &mut HashMap<VersionKey, usize>, packet: &[Reading]) {
+    let next = (packet.len() / 2).max(1);
+    for reading in packet {
+        limits
+            .entry(version_key(reading))
+            .and_modify(|limit| *limit = (*limit).min(next))
+            .or_insert(next);
+    }
 }
 
 /// Append parked entries to the poison file. Plain append (not
@@ -770,16 +799,45 @@ mod tests {
         }
     }
 
-    fn retryable_err() -> Result<(), CoreError> {
+    fn reading_with(secs: i64, glucose: f64, trend: Trend) -> Reading {
+        Reading {
+            patient_id: PatientId::new("p1").unwrap(),
+            source_id: SourceId::new("llu").unwrap(),
+            timestamp: Timestamp::from_unix_seconds(secs).unwrap(),
+            glucose: GlucoseMgDl::new(glucose).unwrap(),
+            trend,
+        }
+    }
+
+    fn sink_err(message: &str, status: Option<u16>) -> Result<(), CoreError> {
         Err(CoreError::Sink {
-            message: "[NS004] 5xx".into(),
+            message: message.to_string(),
+            status,
         })
     }
 
-    fn fatal_err() -> Result<(), CoreError> {
-        Err(CoreError::Sink {
-            message: "[NS003] unexpected status 400".into(),
-        })
+    fn retryable_err() -> Result<(), CoreError> {
+        sink_err("[NS004] 5xx", Some(503))
+    }
+
+    fn status_err(status: u16) -> Result<(), CoreError> {
+        sink_err(&format!("[NS003] unexpected status {status}"), Some(status))
+    }
+
+    fn metric_value(
+        handle: &metrics_exporter_prometheus::PrometheusHandle,
+        name: &str,
+        sink: &str,
+    ) -> f64 {
+        let prefix = format!("{name}{{sink=\"{sink}\"}}");
+        handle
+            .render()
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(&prefix)?;
+                rest.split_whitespace().next()?.parse::<f64>().ok()
+            })
+            .unwrap_or(0.0)
     }
 
     struct ScriptedSink {
@@ -814,7 +872,44 @@ mod tests {
                 .pop()
                 .unwrap_or(Err(CoreError::Sink {
                     message: "test: unscripted call".into(),
+                    status: None,
                 }))
+        }
+    }
+
+    /// Rejects any packet containing the designated bad reading with 400.
+    struct ContentRejectingSink {
+        name: &'static str,
+        bad: VersionKey,
+        pushes: StdMutex<Vec<Vec<Reading>>>,
+    }
+
+    impl ContentRejectingSink {
+        fn new(name: &'static str, bad: &Reading) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                bad: version_key(bad),
+                pushes: StdMutex::new(Vec::new()),
+            })
+        }
+
+        fn pushes(&self) -> Vec<Vec<Reading>> {
+            self.pushes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Sink for ContentRejectingSink {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn push(&self, readings: &[Reading]) -> Result<(), CoreError> {
+            self.pushes.lock().unwrap().push(readings.to_vec());
+            if readings.iter().any(|r| version_key(r) == self.bad) {
+                status_err(400)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -982,6 +1077,7 @@ mod tests {
             "mqtt",
             vec![Err(CoreError::Sink {
                 message: "offline".into(),
+                status: None,
             })],
         );
         let queue =
@@ -1079,6 +1175,7 @@ mod tests {
             "ns",
             vec![Err(CoreError::Sink {
                 message: "[NS004] 5xx".into(),
+                status: Some(503),
             })],
         );
         let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
@@ -1105,6 +1202,7 @@ mod tests {
                 Ok(()),
                 Err(CoreError::Sink {
                     message: "fail".into(),
+                    status: None,
                 }),
             ],
         );
@@ -1133,6 +1231,7 @@ mod tests {
             "cap",
             vec![Err(CoreError::Sink {
                 message: "fail".into(),
+                status: None,
             })],
         );
         let dlq = DlqSink::open(inner.clone(), dir.path(), 3).unwrap();
@@ -1176,6 +1275,7 @@ mod tests {
                 "ns",
                 vec![Err(CoreError::Sink {
                     message: "fail".into(),
+                    status: None,
                 })],
             );
             let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
@@ -1357,119 +1457,434 @@ mod tests {
         );
     }
 
-    // ---- Fatal errors / poison entries ----------------------------------
+    // ---- Content rejection, packet splitting & poison entries -----------
 
     #[tokio::test]
-    async fn fatal_error_does_not_enqueue_batch() {
+    async fn mixed_packet_isolates_only_bad_reading_after_three_singleton_rejections() {
         let dir = TempDir::new().unwrap();
-        let inner = ScriptedSink::new("ns", vec![fatal_err()]);
+        let handle = crate::metrics::init_recorder().expect("metrics recorder");
+        let good_old = reading_at(100);
+        let bad = reading_at(200);
+        let good_new = reading_at(300);
+        let inner = ContentRejectingSink::new("mixed", &bad);
         let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
-        let result = dlq.push(&[reading_at(100)]).await;
-        assert!(result.is_err(), "fatal error still propagates");
-        assert_eq!(
-            dlq.current_size().await,
-            0,
-            "terminally rejected batch must not be enqueued"
-        );
-        assert!(!dir.path().join("dlq/ns.jsonl").exists());
-    }
+        let poison = dir.path().join("dlq/mixed.poison.jsonl");
+        let batch = [good_old.clone(), bad.clone(), good_new.clone()];
 
-    #[tokio::test]
-    async fn poison_queue_is_parked_after_three_fatal_failures() {
-        let dir = TempDir::new().unwrap();
-        // Results are popped from the END of the vec: seed with one
-        // retryable failure, then three fatal rejections, then recovery.
-        let inner = ScriptedSink::new(
-            "ns",
-            vec![
-                Ok(()),          // call 5: healthy again
-                fatal_err(),     // call 4: fatal #3 → park
-                fatal_err(),     // call 3: fatal #2
-                fatal_err(),     // call 2: fatal #1
-                retryable_err(), // call 1: seeds the queue
-            ],
-        );
-        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
-
-        // Seed the queue with a (later poisonous) reading.
-        let _ = dlq.push(&[reading_at(100)]).await;
-        assert_eq!(dlq.current_size().await, 1);
-
-        // Fatal failures with only queued entries: retained for two
-        // attempts, then the poisonous queued entry is parked on the 3rd.
-        for attempt in 1..=2 {
-            let _ = dlq.push(&[]).await;
-            assert_eq!(dlq.current_size().await, 1, "attempt {attempt}");
-            assert!(!dir.path().join("dlq/ns.poison.jsonl").exists());
+        // First poll: 3-reading packet rejected → shrink to singletons, no count.
+        assert!(dlq.push(&batch).await.is_err());
+        assert_eq!(dlq.current_size().await, 3);
+        assert!(!poison.exists());
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+            assert_eq!(state.packet_limits.len(), 3);
+            assert!(state.packet_limits.values().all(|&limit| limit == 1));
         }
-        let _ = dlq.push(&[]).await;
-        assert_eq!(dlq.current_size().await, 0, "queue cleared after parking");
-        let poison = dir.path().join("dlq/ns.poison.jsonl");
-        let contents = std::fs::read_to_string(&poison).unwrap();
-        let lines: Vec<&str> = contents.lines().collect();
-        assert_eq!(lines.len(), 1, "exactly the seeded entry parked");
-        let parked: DlqEntry = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(parked.reading.timestamp.unix_seconds(), 100);
-        assert!(
-            !dir.path().join("dlq/ns.jsonl").exists(),
-            "active queue file removed after parking"
-        );
 
-        // Next cycle: sink healthy — fresh readings flow, poison entry
-        // is not re-pushed.
-        dlq.push(&[reading_at(500)]).await.unwrap();
-        let last = inner.pushes().pop().unwrap();
-        assert_eq!(last.len(), 1);
-        assert_eq!(last[0].timestamp.unix_seconds(), 500);
-    }
-
-    #[tokio::test]
-    async fn rejected_fresh_batch_is_isolated_without_parking_healthy_queue() {
-        let dir = TempDir::new().unwrap();
-        // Seed healthy old entry, then three fatal rejections of the same
-        // fresh batch, then a successful cycle delivering old + new.
-        let inner = ScriptedSink::new(
-            "ns",
-            vec![
-                Ok(()),          // call 5: healthy again
-                fatal_err(),     // call 4: 3rd fatal fresh → isolated
-                fatal_err(),     // call 3: 2nd fatal fresh
-                fatal_err(),     // call 2: 1st fatal fresh
-                retryable_err(), // call 1: seeds healthy old queue
-            ],
-        );
-        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
-        let _ = dlq.push(&[reading_at(100)]).await;
-        assert_eq!(dlq.current_size().await, 1);
-        let poison = dir.path().join("dlq/ns.poison.jsonl");
-
-        for attempt in 1..=2 {
-            assert!(dlq.push(&[reading_at(200)]).await.is_err());
-            assert_eq!(dlq.current_size().await, 1, "attempt {attempt}");
-            assert!(!poison.exists(), "not isolated before threshold");
+        // Second poll: oldest good singleton delivers, then bad singleton counts 1.
+        assert!(dlq.push(&[]).await.is_err());
+        assert_eq!(dlq.current_size().await, 2);
+        assert!(!poison.exists());
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.values().sum::<u32>(), 1);
         }
-        // Third rejection isolates only the fresh batch and returns Ok so
-        // SinkRouter advances its watermark past it.
-        dlq.push(&[reading_at(200)]).await.unwrap();
-        assert_eq!(
-            dlq.current_size().await,
-            1,
-            "healthy queued entry stays active"
-        );
-        let poison_contents = std::fs::read_to_string(&poison).unwrap();
-        let parked: Vec<DlqEntry> = poison_contents
+
+        // Third poll: bad singleton counts 2.
+        assert!(dlq.push(&[]).await.is_err());
+        assert_eq!(dlq.current_size().await, 2);
+        assert!(!poison.exists());
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.values().sum::<u32>(), 2);
+        }
+
+        // Fourth poll: bad singleton counts 3 → discarded, push Ok despite good_new queued.
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 1);
+        let parked: Vec<DlqEntry> = std::fs::read_to_string(&poison)
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(parked.len(), 1);
         assert_eq!(parked[0].reading.timestamp.unix_seconds(), 200);
+        assert_eq!(
+            metric_value(&handle, metrics::COUNTER_DLQ_POISONED, "mixed"),
+            1.0
+        );
 
-        // Next healthy reading drains the preserved old entry too.
-        dlq.push(&[reading_at(300)]).await.unwrap();
+        // Fifth poll drains good_new; poison entry is never re-sent.
+        dlq.push(&[]).await.unwrap();
         assert_eq!(dlq.current_size().await, 0);
-        let last = inner.pushes().pop().unwrap();
-        let timestamps: Vec<i64> = last.iter().map(|r| r.timestamp.unix_seconds()).collect();
-        assert_eq!(timestamps, vec![100, 300]);
+        let delivered: Vec<Vec<i64>> = inner
+            .pushes()
+            .iter()
+            .map(|packet| packet.iter().map(|r| r.timestamp.unix_seconds()).collect())
+            .collect();
+        assert_eq!(
+            delivered,
+            vec![
+                vec![100, 200, 300],
+                vec![100],
+                vec![200],
+                vec![200],
+                vec![200],
+                vec![300],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn third_singleton_rejection_writes_poison_metric_and_removes_reading() {
+        let dir = TempDir::new().unwrap();
+        let handle = crate::metrics::init_recorder().expect("metrics recorder");
+        let inner = ScriptedSink::new(
+            "third",
+            vec![status_err(400), status_err(400), status_err(400)],
+        );
+        let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        let poison = dir.path().join("dlq/third.poison.jsonl");
+
+        assert!(dlq.push(&[reading_at(100)]).await.is_err());
+        assert_eq!(dlq.current_size().await, 1);
+        assert!(!poison.exists());
+        assert!(dlq.push(&[]).await.is_err());
+        assert_eq!(dlq.current_size().await, 1);
+        assert!(!poison.exists());
+        assert_eq!(
+            metric_value(&handle, metrics::COUNTER_DLQ_POISONED, "third"),
+            0.0
+        );
+
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert!(!dir.path().join("dlq/third.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(&poison).unwrap().lines().count(), 1);
+        assert_eq!(
+            metric_value(&handle, metrics::COUNTER_DLQ_POISONED, "third"),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn http_400_and_422_singleton_rejections_count_together() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new(
+            "ns",
+            vec![status_err(400), status_err(422), status_err(400)],
+        );
+        let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+
+        assert!(dlq.push(&[reading_at(100)]).await.is_err());
+        assert!(dlq.push(&[]).await.is_err());
+        assert_eq!(dlq.current_size().await, 1);
+        assert!(!poison.exists());
+
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert_eq!(std::fs::read_to_string(poison).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_413_shrinks_packets_without_counting_and_never_discards_singleton() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("ns", (0..6).map(|_| status_err(413)).collect());
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+        let batch: Vec<Reading> = (0..4).map(|i| reading_at(100 + i)).collect();
+
+        assert!(dlq.push(&batch).await.is_err());
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+            assert!(state.packet_limits.values().all(|&limit| limit == 2));
+        }
+        assert!(dlq.push(&[]).await.is_err());
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+        }
+        let sizes: Vec<usize> = inner.pushes().iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![4, 2], "multi-reading 413 packets shrink");
+
+        for _ in 0..3 {
+            assert!(dlq.push(&[]).await.is_err());
+            assert_eq!(dlq.current_size().await, 4);
+            assert!(!poison.exists());
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+        }
+        let sizes: Vec<usize> = inner.pushes().iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![4, 2, 1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn other_ns003_statuses_are_retryable_and_never_count() {
+        for status in [302, 404] {
+            let dir = TempDir::new().unwrap();
+            let inner = ScriptedSink::new(
+                "ns",
+                vec![
+                    Ok(()),
+                    status_err(status),
+                    status_err(status),
+                    status_err(status),
+                ],
+            );
+            let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+            let poison = dir.path().join("dlq/ns.poison.jsonl");
+
+            assert!(
+                dlq.push(&[reading_at(100)]).await.is_err(),
+                "status {status}"
+            );
+            for attempt in 2..=3 {
+                assert!(
+                    dlq.push(&[]).await.is_err(),
+                    "status {status} attempt {attempt}"
+                );
+            }
+            assert_eq!(dlq.current_size().await, 1);
+            assert!(!poison.exists(), "status {status} must never poison");
+            {
+                let state = dlq.state.lock().await;
+                assert!(state.rejections.is_empty());
+                assert!(state.packet_limits.is_empty());
+            }
+            dlq.push(&[]).await.unwrap();
+            assert_eq!(dlq.current_size().await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_500_429_and_transport_failures_never_count_or_shrink() {
+        let cases = [
+            ("500", Some(500), "[NS004] transient"),
+            ("429", Some(429), "[NS004] transient"),
+            ("transport", None, "[NS001] transport"),
+        ];
+        for (name, status, message) in cases {
+            let dir = TempDir::new().unwrap();
+            let inner = ScriptedSink::new(
+                "ns",
+                vec![
+                    Ok(()),
+                    sink_err(message, status),
+                    sink_err(message, status),
+                    sink_err(message, status),
+                ],
+            );
+            let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+            let poison = dir.path().join("dlq/ns.poison.jsonl");
+
+            assert!(
+                dlq.push(&[reading_at(100), reading_at(200)]).await.is_err(),
+                "{name}"
+            );
+            assert!(dlq.push(&[]).await.is_err(), "{name}");
+            assert!(dlq.push(&[]).await.is_err(), "{name}");
+            assert_eq!(dlq.current_size().await, 2, "{name}");
+            assert!(!poison.exists(), "{name}");
+            {
+                let state = dlq.state.lock().await;
+                assert!(state.rejections.is_empty(), "{name}");
+                assert!(state.packet_limits.is_empty(), "{name}");
+            }
+            dlq.push(&[]).await.unwrap();
+            assert_eq!(dlq.current_size().await, 0, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn halving_progresses_across_polls_and_counts_at_most_one_reading_per_run() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new(
+            "ns",
+            vec![status_err(400), status_err(400), status_err(400)],
+        );
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+        let batch: Vec<Reading> = (0..4).map(|i| reading_at(100 + i)).collect();
+
+        assert!(dlq.push(&batch).await.is_err()); // 4 → limit 2
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+            assert!(state.packet_limits.values().all(|&limit| limit == 2));
+        }
+        assert!(dlq.push(&[]).await.is_err()); // 2 → limit 1 for first two
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.rejections.is_empty());
+        }
+        assert!(dlq.push(&[]).await.is_err()); // singleton → count only first
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.len(), 1);
+            assert_eq!(state.rejections.values().sum::<u32>(), 1);
+        }
+        assert_eq!(dlq.current_size().await, 4);
+        assert!(!poison.exists());
+        let sizes: Vec<usize> = inner.pushes().iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![4, 2, 1]);
+    }
+
+    #[test]
+    fn version_key_distinguishes_glucose_and_trend_corrections() {
+        let base = reading_with(100, 110.0, Trend::Flat);
+        let glucose_changed = reading_with(100, 120.0, Trend::Flat);
+        let trend_changed = reading_with(100, 110.0, Trend::SingleUp);
+        assert_ne!(version_key(&base), version_key(&glucose_changed));
+        assert_ne!(version_key(&base), version_key(&trend_changed));
+        assert_eq!(version_key(&base), version_key(&base.clone()));
+    }
+
+    #[tokio::test]
+    async fn content_correction_resets_rejection_count() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("ns", (0..5).map(|_| status_err(400)).collect());
+        let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+        let old = reading_with(100, 110.0, Trend::Flat);
+        let corrected = reading_with(100, 120.0, Trend::SingleUp);
+
+        assert!(dlq.push(std::slice::from_ref(&old)).await.is_err());
+        assert!(dlq.push(&[]).await.is_err());
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.get(&version_key(&old)), Some(&2));
+        }
+        assert!(dlq.push(std::slice::from_ref(&corrected)).await.is_err());
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.len(), 1);
+            assert_eq!(state.rejections.get(&version_key(&corrected)), Some(&1));
+            assert!(!state.rejections.contains_key(&version_key(&old)));
+        }
+        assert!(!poison.exists());
+        assert!(dlq.push(&[]).await.is_err());
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        let parked: Vec<DlqEntry> = std::fs::read_to_string(&poison)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].reading.glucose.get(), 120.0);
+        assert_eq!(parked[0].reading.trend, Trend::SingleUp);
+    }
+
+    #[tokio::test]
+    async fn content_correction_resets_packet_split_state() {
+        let dir = TempDir::new().unwrap();
+        let inner = ScriptedSink::new("ns", vec![Ok(()), status_err(400)]);
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
+        let old = [
+            reading_with(100, 110.0, Trend::Flat),
+            reading_with(200, 110.0, Trend::Flat),
+        ];
+        assert!(dlq.push(&old).await.is_err());
+        {
+            let state = dlq.state.lock().await;
+            assert!(state.packet_limits.values().all(|&limit| limit == 1));
+        }
+
+        let corrected = [
+            reading_with(100, 120.0, Trend::Flat),
+            reading_with(200, 120.0, Trend::Flat),
+        ];
+        dlq.push(&corrected).await.unwrap();
+        let sizes: Vec<usize> = inner.pushes().iter().map(Vec::len).collect();
+        assert_eq!(
+            sizes,
+            vec![2, 2],
+            "corrected versions start at normal packet size"
+        );
+        assert_eq!(dlq.current_size().await, 0);
+        let state = dlq.state.lock().await;
+        assert!(state.rejections.is_empty());
+        assert!(state.packet_limits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_clears_rejection_counters() {
+        let dir = TempDir::new().unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+        {
+            let inner = ScriptedSink::new("ns", (0..2).map(|_| status_err(400)).collect());
+            let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+            assert!(dlq.push(&[reading_at(100)]).await.is_err());
+            assert!(dlq.push(&[]).await.is_err());
+            assert_eq!(dlq.current_size().await, 1);
+        }
+
+        let inner = ScriptedSink::new("ns", (0..3).map(|_| status_err(400)).collect());
+        let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+        assert_eq!(dlq.current_size().await, 1);
+        for attempt in 1..=2 {
+            assert!(
+                dlq.push(&[]).await.is_err(),
+                "post-restart attempt {attempt}"
+            );
+            assert!(!poison.exists(), "post-restart attempt {attempt}");
+        }
+        {
+            let state = dlq.state.lock().await;
+            assert_eq!(state.rejections.values().sum::<u32>(), 2);
+        }
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert_eq!(std::fs::read_to_string(&poison).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn restart_clears_packet_split_state() {
+        let dir = TempDir::new().unwrap();
+        {
+            let inner = ScriptedSink::new("ns", vec![status_err(400)]);
+            let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+            assert!(dlq.push(&[reading_at(100), reading_at(200)]).await.is_err());
+            let state = dlq.state.lock().await;
+            assert!(state.packet_limits.values().all(|&limit| limit == 1));
+        }
+
+        let inner = ScriptedSink::new("ns", vec![Ok(())]);
+        let dlq = DlqSink::open(inner.clone(), dir.path(), 1000).unwrap();
+        dlq.push(&[]).await.unwrap();
+        let sizes: Vec<usize> = inner.pushes().iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![2], "restart starts at normal packet size");
+    }
+
+    #[tokio::test]
+    async fn poison_write_failure_keeps_reading_for_retry() {
+        let dir = TempDir::new().unwrap();
+        let poison = dir.path().join("dlq/ns.poison.jsonl");
+        std::fs::create_dir_all(&poison).unwrap();
+        let inner = ScriptedSink::new("ns", (0..4).map(|_| status_err(400)).collect());
+        let dlq = DlqSink::open(inner, dir.path(), 1000).unwrap();
+
+        assert!(dlq.push(&[reading_at(100)]).await.is_err());
+        assert!(dlq.push(&[]).await.is_err());
+        assert!(
+            dlq.push(&[]).await.is_err(),
+            "poison write failure still returns Err"
+        );
+        assert_eq!(
+            dlq.current_size().await,
+            1,
+            "reading retained after poison write failure"
+        );
+        let queue = dir.path().join("dlq/ns.jsonl");
+        assert_eq!(std::fs::read_to_string(&queue).unwrap().lines().count(), 1);
+
+        std::fs::remove_dir(&poison).unwrap();
+        dlq.push(&[]).await.unwrap();
+        assert_eq!(dlq.current_size().await, 0);
+        assert_eq!(std::fs::read_to_string(&poison).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]
@@ -1479,6 +1894,7 @@ mod tests {
         let unauthorized = || {
             Err(CoreError::Sink {
                 message: "[NS002] unauthorized".into(),
+                status: Some(401),
             })
         };
         let inner = ScriptedSink::new(
@@ -1511,6 +1927,7 @@ mod tests {
         let forbidden = || {
             Err(CoreError::Sink {
                 message: "[NS006] forbidden".into(),
+                status: Some(403),
             })
         };
         let inner = ScriptedSink::new("ns", vec![Ok(()), forbidden(), forbidden(), forbidden()]);

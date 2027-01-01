@@ -191,7 +191,7 @@ loop (before wrapping in `CoreError`) still report their inner
 | LLU011  | `gluco-hub/src/sources/llu/error.rs`| invalid LibreLink Up authentication header |
 | NS001   | `gluco-hub/src/sinks/nightscout/client.rs` | HTTP transport error |
 | NS002   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout rejected api-secret (401) |
-| NS003   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned non-success status (e.g. 400 rejected payload, unfollowed 3xx) |
+| NS003   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned non-success status (400/422 content rejection, 413 packet too large, unfollowed 3xx, 404; status also preserved in `CoreError::Sink`) |
 | NS004   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout returned a transient error (5xx, 429) |
 | NS005   | `gluco-hub/src/sinks/nightscout/client.rs` | invalid Nightscout base URL |
 | NS006   | `gluco-hub/src/sinks/nightscout/client.rs` | Nightscout forbidden (403) |
@@ -375,22 +375,30 @@ On each `push(batch)`:
 2. Try the inner sink in chunks of at most 500 readings, persisting the
    remainder after every delivered chunk — a timeout or cancellation
    keeps the progress of the chunks already delivered. On success: clear
-   the queue, delete the file, bump `cgm_dlq_drained_total`. On a
-   retryable failure (transport, 5xx/429, auth `[NS002]`/`[NS006]`) or
-   a fatal payload rejection (`[NS003]`): enforce `max_entries` only on
-   the entries being persisted, dropping the oldest and bumping
-   `cgm_dlq_evicted_total`, then persist atomically
-   (`tempfile::NamedTempFile::persist`) and bump
+   the queue, delete the file, bump `cgm_dlq_drained_total`. On failure,
+   enforce `max_entries` only on the entries being persisted, dropping
+   the oldest and bumping `cgm_dlq_evicted_total`, then persist
+   atomically (`tempfile::NamedTempFile::persist`) and bump
    `cgm_dlq_enqueued_total` by the number of newly-added readings. A
    batch being delivered is never trimmed.
-3. On a fatal payload rejection (`[NS003]`): never enqueue the fresh
-   batch. A rejected fresh batch does not increment the failed-attempt
-   streak of already-queued entries; after three consecutive rejections
-   the fresh batch is isolated into `<sink>.poison.jsonl`
-   (`cgm_dlq_poisoned_total`) and the push returns success so the
-   router watermark advances, while healthy queued entries stay active.
-   If only already-queued entries were rejected, three consecutive
-   failures park those queued entries (`cgm_dlq_poisoned_total`).
+3. Classify failures from the explicit HTTP status carried in
+   `CoreError::Sink` (set by `NightscoutSink`). Only HTTP 400 and 422 are
+   content rejections; 413 means packet too large; redirects, auth
+   401/403 (`[NS002]`/`[NS006]`), 404, 5xx/429, transport, timeouts and
+   other errors are retryable with no rejection count or packet shrink.
+   A rejected multi-reading packet (400/422/413, size > 1) counts nobody
+   and halves the remembered packet size for every unchanged reading
+   version in it; readings stay queued for later polls in smaller
+   packets. A singleton 400/422 rejection counts once for that
+   `(timestamp, source_id, patient_id, glucose, trend)` version. After
+   three singleton rejections the reading is appended to
+   `<sink>.poison.jsonl` (`cgm_dlq_poisoned_total`) and removed from the
+   active queue; if the failed set is fully resolved by that discard the
+   push returns success so the router watermark advances, otherwise it
+   returns an error. A poison write failure keeps the reading queued. A
+   singleton 413 is deferred with a warning and never counted or
+   discarded. A corrected reading starts with fresh counters and packet
+   size; counters and split progress are in-memory only.
 
 On startup `DlqSink::open_with_shared_depth` reads any pre-existing JSONL
 file into the in-memory queue, so the first push after a restart replays
@@ -399,9 +407,9 @@ whatever was outstanding when the previous run exited.
 Per-sink files at `<state_dir>/dlq/<sink_name>.jsonl`, one JSON-encoded
 `Reading` per line. Bounded by `[dlq] max_entries` (default 10000 ≈ 35
 days at the LLU 5-min raster, allowed 100..=1_000_000). Disable wholesale
-via `[dlq] enabled = false`. Non-retryable batches parked after three
-failures land in `<state_dir>/dlq/<sink_name>.poison.jsonl`, which is
-never read back.
+via `[dlq] enabled = false`. Readings individually rejected three times
+on singleton HTTP 400/422 land in
+`<state_dir>/dlq/<sink_name>.poison.jsonl`, which is never read back.
 
 ### Home Assistant MQTT auto-discovery (opt-in)
 
